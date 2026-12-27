@@ -19,7 +19,7 @@
       pkgs = r.pkgs;
     in {
       default = pkgs.mkShell {
-        packages = [ r.toolchain pkgs.cargo-nextest ];
+        packages = [ r.toolchain pkgs.cargo-nextest pkgs.uv ];
         RUSTUP_TOOLCHAIN = "${r.toolchain}";
       };
     });
