@@ -144,7 +144,7 @@ impl CscMatrix {
     }
 
     /// The rows and values of one column.
-    pub(crate) fn column(&self, j: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
+    pub(crate) fn column(&self, j: usize) -> impl Iterator<Item = (usize, f64)> + Clone + '_ {
         let range = self.col_ptr[j]..self.col_ptr[j + 1];
         let rows = self.row_idx[range.clone()].iter().copied();
         rows.zip(self.values[range].iter().copied())
