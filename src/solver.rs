@@ -17,7 +17,7 @@
 //! vanish when the centre follows the iterates.
 
 use crate::kkt::{KktSystem, Point};
-use crate::scaled::{Limit, ScaledProblem};
+use crate::scaled::{Limit, ScaledProblem, largest};
 use crate::{Error, Problem, Settings};
 
 /// How a solve ended.
@@ -31,6 +31,10 @@ pub enum Status {
     /// it: with `z = z_upper - z_lower` and `w = x_upper_z - x_lower_z`, they give
     /// `Aᵀ y + Gᵀ z + w = 0`, while the same combination of the right-hand sides is
     /// negative. Their largest entry is one.
+    ///
+    /// The sum is zero only up to rounding errors, so the proof has a finite
+    /// reach. It covers at least the points ten times as large as the last
+    /// iterate.
     PrimalInfeasible,
     /// The objective falls without limit, if any point satisfies the constraints.
     /// `x` is a direction of such descent, with a largest entry of one.
@@ -99,7 +103,8 @@ struct Magnitudes {
 ///
 /// Construction scales the problem, chooses an elimination order and allocates
 /// all memory. [`update`](Self::update) and [`solve`](Self::solve) allocate
-/// nothing.
+/// nothing, with one exception: for large or dense problems, `faer` creates a
+/// buffer for matrix products at the first solve of each thread, and keeps it.
 ///
 /// ```
 /// use piqp::{CscMatrix, Problem, Settings, Solver, Status};
@@ -155,6 +160,8 @@ const PROGRESS: f64 = 0.95;
 const FAR_FROM_CENTRE: f64 = 0.9;
 /// Steps without a new centre before the proximal terms may become very weak.
 const STALLED_STEPS: usize = 7;
+/// How much farther out than the iterate a proof of infeasibility must reach.
+const PROOF_MARGIN: f64 = 10.;
 /// Factorizations with increased `ρ` and `δ` before giving up.
 const FACTORIZATIONS: usize = 10;
 
@@ -165,7 +172,8 @@ impl Solver {
         let scaled = ScaledProblem::new(problem, settings.scaling_iter, settings.scale_cost)?;
         let kkt = KktSystem::new(&scaled, settings.kkt_form)?;
         let (n, p, m) = (scaled.n, scaled.p, scaled.m);
-        let point = Point::new(&scaled);
+        // A clone would not keep the memory reserved for more limits.
+        let point = || Point::new(&scaled);
         Ok(Self {
             settings,
             kkt,
@@ -179,12 +187,12 @@ impl Solver {
                 x_upper_z: vec![0.; n],
                 info: Info::default(),
             },
-            centre: point.clone(),
-            residual: point.clone(),
-            rhs: point.clone(),
-            step: point.clone(),
-            drift: point.clone(),
-            point,
+            centre: point(),
+            residual: point(),
+            rhs: point(),
+            step: point(),
+            drift: point(),
+            point: point(),
             rows: vec![0.; m + n],
             info: Info::default(),
             magnitudes: Magnitudes::default(),
@@ -600,8 +608,13 @@ impl Solver {
     }
 
     /// Whether the change of the multipliers proves by Farkas' lemma that no point
-    /// satisfies the constraints: `Aᵀ y + Hᵀ z = 0` with `z ≥ 0` while
-    /// `bᵀ y + hᵀ z < 0`. If so, it replaces the multipliers.
+    /// satisfies the constraints. If so, it replaces the multipliers.
+    ///
+    /// Every `(y, z)` with `z ≥ 0` gives `bᵀ y + hᵀ z ≥ xᵀ r` for all points `x` that
+    /// satisfy the constraints, where `r = Aᵀ y + Hᵀ z`. A limit on `x_j` can cancel
+    /// `r_j` by a larger multiplier. If the left side is still negative, no point
+    /// that is close enough to zero satisfies the constraints. That region must
+    /// contain the iterate by a wide margin, or a small `r` proves nothing.
     ///
     /// Multipliers also change much while they converge, so the primal residual must
     /// have stalled.
@@ -609,31 +622,46 @@ impl Solver {
         if self.info.primal_residual < PROGRESS * previous.primal_residual {
             return false;
         }
-        let (problem, drift) = (&self.problem, &self.drift);
-        let limit = |k: usize| drift.z[k] * problem.row_scale[problem.limits[k].row];
-        let y = drift
-            .y
-            .iter()
-            .zip(&problem.equality_scale)
-            .map(|(y, e)| y * e);
-        let z = (0..drift.z.len()).map(limit);
-        let size = y.chain(z.clone()).fold(0f64, |max, v| max.max(v.abs()));
-        let error = self.settings.eps_primal_infeasible * size;
-        let value = dot(&problem.b, &drift.y) + dot(&problem.h, &drift.z);
-        if size == 0. || value >= -error || !z.clone().all(|z| z >= -error) {
-            return false;
+        let (problem, dy) = (&self.problem, &self.drift.y);
+        let Point { x: r, z, .. } = &mut self.rhs;
+        for (z, dz) in z.iter_mut().zip(&self.drift.z) {
+            *z = dz.max(0.);
         }
-        let forces = &mut self.rhs.x;
-        forces.fill(0.);
-        problem.at.add_mul(1., &drift.y, forces);
-        problem.add_limit_forces(&drift.z, &mut self.rows, forces);
-        // `size` lacks the factor `1/γ` that `dual_norm` includes.
-        if problem.dual_norm(forces) * problem.cost_scale > error {
+        r.fill(0.);
+        problem.at.add_mul(1., dy, r);
+        problem.add_limit_forces(z, &mut self.rows, r);
+        for (limit, z) in problem.limits.iter().zip(z.iter_mut()) {
+            if let Some(j) = limit.row.checked_sub(problem.m)
+                && limit.sign * r[j] < 0.
+            {
+                *z -= limit.sign * r[j] / problem.variable_row[j];
+                r[j] = 0.;
+            }
+        }
+        // All quantities lack the factor `1/γ` of the unscaled multipliers.
+        let y = dy.iter().zip(&problem.equality_scale).map(|(y, e)| y * e);
+        let rows = problem
+            .limits
+            .iter()
+            .map(|limit| problem.row_scale[limit.row]);
+        let size = largest(y.chain(z.iter().zip(rows).map(|(z, f)| z * f)));
+        let error = self.settings.eps_primal_infeasible * size;
+        let value = dot(&problem.b, dy) + dot(&problem.h, z);
+        // The proof covers all points with `|x_j| ≤ margin (|x_j| + mean |x|)`, where the
+        // right side is the iterate, if `xᵀ r > bᵀ y + hᵀ z` there.
+        let x = self.point.x.iter().zip(&problem.x_scale);
+        let mean = x.map(|(x, d)| (x * d).abs()).sum::<f64>() / problem.n as f64;
+        let reach = r.iter().zip(&self.point.x).zip(&problem.x_scale);
+        let unproven: f64 = reach
+            .map(|((r, x), d)| r.abs() * (x.abs() + mean / d))
+            .sum();
+        let r = problem.dual_norm(r) * problem.cost_scale;
+        if value >= -error || r > error || unproven * PROOF_MARGIN >= -value {
             return false;
         }
         let factor = problem.cost_scale / size;
-        for (v, drift) in [(&mut self.point.y, &drift.y), (&mut self.point.z, &drift.z)] {
-            v.iter_mut().zip(drift).for_each(|(v, d)| *v = factor * d);
+        for (v, change) in [(&mut self.point.y, dy), (&mut self.point.z, z)] {
+            v.iter_mut().zip(change).for_each(|(v, d)| *v = factor * d);
         }
         true
     }
@@ -645,10 +673,9 @@ impl Solver {
             return false;
         }
         let (problem, dx, work) = (&self.problem, &self.drift.x, &mut self.rhs);
-        let scaled = dx.iter().zip(&problem.x_scale).map(|(x, d)| x * d);
-        let size = scaled.fold(0f64, |max, v| max.max(v.abs()));
+        let size = largest(dx.iter().zip(&problem.x_scale).map(|(x, d)| x * d));
         let error = self.settings.eps_dual_infeasible * size;
-        if size == 0. || dot(&problem.c, dx) / problem.cost_scale >= -error {
+        if dot(&problem.c, dx) / problem.cost_scale >= -error {
             return false;
         }
         work.y.fill(0.);

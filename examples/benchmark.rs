@@ -75,9 +75,7 @@ fn set(settings: &mut Settings, key: &str, value: &str) -> Result<(), Box<dyn Er
 
 fn read(path: &Path) -> Result<Problem, Box<dyn Error>> {
     let bytes = std::fs::read(path)?;
-    let mut numbers = bytes
-        .chunks_exact(8)
-        .map(|b| f64::from_le_bytes(b.try_into().unwrap()));
+    let mut numbers = bytes.as_chunks().0.iter().map(|b| f64::from_le_bytes(*b));
     let mut take = |count: usize| -> Vec<f64> { numbers.by_ref().take(count).collect() };
     let sizes = take(3);
     let [n, p, m] = [0, 1, 2].map(|i| sizes[i] as usize);

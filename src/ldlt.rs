@@ -115,16 +115,27 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             (state >> 33) as f64 / (1u64 << 31) as f64
         };
+        let positive = n - negative;
         let mut entries = Vec::new();
+        // The diagonal of the positive block exceeds the rest of its row, which
+        // makes the block positive definite.
+        let mut row_sum = vec![0.; n];
         for j in 0..n {
             for i in 0..j {
                 // No entry couples two negative rows, as in a KKT matrix.
-                if i < n - negative && next() < 0.15 {
-                    entries.push((i, j, 2. * next() - 1.));
+                if i < positive && next() < 0.15 {
+                    let v = 2. * next() - 1.;
+                    entries.push((i, j, v));
+                    if j < positive {
+                        row_sum[i] += v.abs();
+                        row_sum[j] += v.abs();
+                    }
                 }
             }
-            let sign = if j < n - negative { 1. } else { -1. };
-            entries.push((j, j, sign * (1. + 8. * next())));
+        }
+        for (j, sum) in row_sum.into_iter().enumerate() {
+            let sign = if j < positive { 1. } else { -1. };
+            entries.push((j, j, sign * (1. + sum + next())));
         }
         CscMatrix::from_triplets(n, n, entries).unwrap()
     }

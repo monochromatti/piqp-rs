@@ -7,7 +7,7 @@ use crate::Error;
 /// The rows of column `j` are `row_idx[col_ptr[j]..col_ptr[j + 1]]`, strictly
 /// increasing, with their values at the same positions. A stored value may be
 /// zero: it keeps its place in the pattern, so that a later
-/// [update](crate) can change it.
+/// [update](crate::Solver::update) can change it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CscMatrix {
     nrows: usize,

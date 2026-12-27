@@ -25,10 +25,11 @@ pub struct Settings {
     /// Difference allowed in addition, relative to the largest term of the
     /// objectives.
     pub eps_gap_rel: f64,
-    /// Relative error allowed in a proof that no point satisfies the constraints.
+    /// Error allowed in a proof that no point satisfies the constraints, relative
+    /// to its largest multiplier.
     pub eps_primal_infeasible: f64,
-    /// Relative error allowed in a direction along which the objective falls
-    /// forever.
+    /// Error allowed in the direction of an endless descent, relative to its
+    /// largest component.
     pub eps_dual_infeasible: f64,
     /// Newton steps before giving up.
     pub max_iter: usize,

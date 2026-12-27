@@ -1,0 +1,517 @@
+//! Solutions are checked against the data of the caller: the optimality
+//! conditions, or the proof that no solution exists.
+
+use piqp::{CscMatrix, Error, KktForm, Problem, Settings, Solution, Solver, Status};
+
+const INF: f64 = f64::INFINITY;
+const FORMS: [KktForm; 4] = [
+    KktForm::Full,
+    KktForm::CondenseEqualities,
+    KktForm::CondenseInequalities,
+    KktForm::CondenseAll,
+];
+
+/// `matrix x`.
+fn times(matrix: &CscMatrix, x: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.; matrix.nrows()];
+    for (j, x) in x.iter().enumerate() {
+        for k in matrix.col_ptr()[j]..matrix.col_ptr()[j + 1] {
+            out[matrix.row_idx()[k]] += matrix.values()[k] * x;
+        }
+    }
+    out
+}
+
+/// `matrixᵀ y`.
+fn transpose_times(matrix: &CscMatrix, y: &[f64]) -> Vec<f64> {
+    let columns = matrix.col_ptr().windows(2);
+    columns
+        .map(|w| {
+            let entries = w[0]..w[1];
+            entries
+                .map(|k| matrix.values()[k] * y[matrix.row_idx()[k]])
+                .sum()
+        })
+        .collect()
+}
+
+/// `P x`, of which only the upper triangle counts.
+fn curvature(p: &CscMatrix, x: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.; x.len()];
+    for j in 0..x.len() {
+        for k in p.col_ptr()[j]..p.col_ptr()[j + 1] {
+            let (i, v) = (p.row_idx()[k], p.values()[k]);
+            if i <= j {
+                out[i] += v * x[j];
+            }
+            if i < j {
+                out[j] += v * x[i];
+            }
+        }
+    }
+    out
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
+fn largest(values: &[f64]) -> f64 {
+    values.iter().fold(0., |max, v| max.max(v.abs()))
+}
+
+/// `Aᵀ y + Gᵀ (z_upper - z_lower) + x_upper_z - x_lower_z`.
+fn constraint_forces(problem: &Problem, solution: &Solution) -> Vec<f64> {
+    let net = |upper: &[f64], lower: &[f64]| -> Vec<f64> {
+        upper.iter().zip(lower).map(|(u, l)| u - l).collect()
+    };
+    let equalities = transpose_times(&problem.a, &solution.y);
+    let rows = transpose_times(&problem.g, &net(&solution.z_upper, &solution.z_lower));
+    let bounds = net(&solution.x_upper_z, &solution.x_lower_z);
+    let sum = equalities.iter().zip(rows).zip(bounds);
+    sum.map(|((a, g), x)| a + g + x).collect()
+}
+
+/// Checks the optimality conditions of a solved problem.
+fn check_optimal(problem: &Problem, solution: &Solution, tolerance: f64) {
+    assert_eq!(solution.status, Status::Solved, "{:?}", solution.info);
+    let x = &solution.x;
+    let px = curvature(&problem.p, x);
+    let forces = constraint_forces(problem, solution);
+    for j in 0..x.len() {
+        let gradient = px[j] + problem.c[j] + forces[j];
+        assert!(gradient.abs() < tolerance, "gradient {j}: {gradient}");
+    }
+    for (i, (ax, b)) in times(&problem.a, x).iter().zip(&problem.b).enumerate() {
+        assert!((ax - b).abs() < tolerance, "equality {i}: {ax} != {b}");
+    }
+    let gx = times(&problem.g, x);
+    // A multiplier pushes only where its limit is reached.
+    let limits = [
+        (&gx, &problem.h_lower, &solution.z_lower, -1.),
+        (&gx, &problem.h_upper, &solution.z_upper, 1.),
+        (x, &problem.x_lower, &solution.x_lower_z, -1.),
+        (x, &problem.x_upper, &solution.x_upper_z, 1.),
+    ];
+    for (value, limit, z, sign) in limits {
+        for i in 0..z.len() {
+            assert!(z[i] >= 0., "multiplier {i}: {}", z[i]);
+            if limit[i].is_finite() {
+                let slack = sign * (limit[i] - value[i]);
+                assert!(slack > -tolerance, "limit {i} is exceeded by {slack}");
+                let product = slack * z[i];
+                assert!(product.abs() < 10. * tolerance, "product {i}: {product}");
+            } else {
+                assert_eq!(z[i], 0., "an infinite limit has a multiplier");
+            }
+        }
+    }
+    let objective = dot(x, &px) / 2. + dot(&problem.c, x);
+    let error = (solution.info.primal_objective - objective).abs();
+    assert!(error < tolerance * (1. + objective.abs()));
+}
+
+/// Checks that the multipliers rule out every point: the constraints imply
+/// `0 ≤ value`, but the value is negative.
+fn check_infeasible(problem: &Problem, solution: &Solution) {
+    assert_eq!(solution.status, Status::PrimalInfeasible);
+    let forces = constraint_forces(problem, solution);
+    assert!(largest(&forces) < 1e-4, "{forces:?}");
+    let mut value = dot(&problem.b, &solution.y);
+    for (limit, z, sign) in [
+        (&problem.h_lower, &solution.z_lower, -1.),
+        (&problem.h_upper, &solution.z_upper, 1.),
+        (&problem.x_lower, &solution.x_lower_z, -1.),
+        (&problem.x_upper, &solution.x_upper_z, 1.),
+    ] {
+        for (limit, z) in limit.iter().zip(z) {
+            assert!(*z >= 0.);
+            if *z > 0. {
+                value += sign * limit * z;
+            }
+        }
+    }
+    assert!(value < -1e-4, "{value}");
+}
+
+/// Checks that `x` is a direction in which every feasible point can move without
+/// end while the objective falls.
+fn check_unbounded(problem: &Problem, solution: &Solution) {
+    assert_eq!(solution.status, Status::DualInfeasible);
+    let x = &solution.x;
+    assert!((largest(x) - 1.).abs() < 1e-12);
+    assert!(largest(&curvature(&problem.p, x)) < 1e-4);
+    assert!(dot(&problem.c, x) < -1e-4);
+    assert!(largest(&times(&problem.a, x)) < 1e-4);
+    let gx = times(&problem.g, x);
+    for (value, lower, upper) in [
+        (&gx, &problem.h_lower, &problem.h_upper),
+        (x, &problem.x_lower, &problem.x_upper),
+    ] {
+        for i in 0..value.len() {
+            assert!(lower[i].is_infinite() || value[i] > -1e-4);
+            assert!(upper[i].is_infinite() || value[i] < 1e-4);
+        }
+    }
+}
+
+fn solve(problem: &Problem, kkt_form: KktForm) -> Solution {
+    let settings = Settings {
+        kkt_form,
+        ..Settings::default()
+    };
+    Solver::new(problem, settings).unwrap().solve().clone()
+}
+
+/// Repeatable pseudorandom numbers in `[0, 1)`.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> f64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) as f64 / (1u64 << 31) as f64
+    }
+    /// A number in `[-1, 1)`.
+    fn signed(&mut self) -> f64 {
+        2. * self.next() - 1.
+    }
+    fn matrix(&mut self, rows: usize, columns: usize, density: f64) -> CscMatrix {
+        let mut entries = Vec::new();
+        for i in 0..rows {
+            for j in 0..columns {
+                if self.next() < density {
+                    entries.push((i, j, self.signed()));
+                }
+            }
+        }
+        CscMatrix::from_triplets(rows, columns, entries).unwrap()
+    }
+}
+
+/// A feasible problem with limits of every kind: absent, on one side, on both
+/// sides, and with equal sides. The curvature has rank `n / 2`, and the last
+/// equality repeats the first.
+fn mixed(seed: u64, n: usize) -> Problem {
+    let mut random = Random(seed);
+    let half = random.matrix(n / 2, n, 0.3);
+    let mut entries = Vec::new();
+    for j in 0..n {
+        let mut unit = vec![0.; n];
+        unit[j] = 1.;
+        let column = transpose_times(&half, &times(&half, &unit));
+        entries.extend(column.into_iter().enumerate().map(|(i, v)| (i, j, v)));
+    }
+    let p = CscMatrix::from_triplets(n, n, entries).unwrap();
+    let c = (0..n).map(|_| 3. * random.signed()).collect();
+
+    let feasible: Vec<f64> = (0..n).map(|_| random.signed()).collect();
+    let equalities = n / 4;
+    let unique = random.matrix(equalities, n, 0.3);
+    let mut entries = Vec::new();
+    for j in 0..n {
+        for k in unique.col_ptr()[j]..unique.col_ptr()[j + 1] {
+            let (i, v) = (unique.row_idx()[k], unique.values()[k]);
+            entries.push((i, j, v));
+            if i == 0 {
+                entries.push((equalities, j, 2. * v));
+            }
+        }
+    }
+    let a = CscMatrix::from_triplets(equalities + 1, n, entries).unwrap();
+    let b = times(&a, &feasible);
+
+    let g = random.matrix(n, n, 0.2);
+    let mut limits = |values: Vec<f64>, bounded: bool| -> (Vec<f64>, Vec<f64>) {
+        let pairs = values.into_iter().enumerate().map(|(i, v)| {
+            let (lower, upper) = (v - random.next(), v + random.next());
+            match i % 5 {
+                0 if !bounded => (-INF, INF),
+                1 if !bounded => (lower, INF),
+                2 if !bounded => (-INF, upper),
+                3 if !bounded => (v, v),
+                _ => (lower, upper),
+            }
+        });
+        pairs.unzip()
+    };
+    let (h_lower, h_upper) = limits(times(&g, &feasible), false);
+    // Bounds on all variables ensure that a solution exists.
+    let (x_lower, x_upper) = limits(feasible, true);
+    Problem::new(p, c)
+        .equalities(a, b)
+        .inequalities(g, h_lower, h_upper)
+        .bounds(x_lower, x_upper)
+}
+
+#[test]
+fn every_kkt_form_reaches_the_same_optimum() {
+    for seed in 0..20 {
+        let problem = mixed(seed, 8 + 2 * seed as usize);
+        let solutions = FORMS.map(|form| solve(&problem, form));
+        for solution in &solutions {
+            check_optimal(&problem, solution, 1e-6);
+            let (a, b) = (solution.info, solutions[0].info);
+            assert!((a.primal_objective - b.primal_objective).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn the_form_of_the_curvature_matrix_does_not_matter() {
+    let full = mixed(3, 12);
+    let mut upper = full.clone();
+    let mut entries = Vec::new();
+    for j in 0..12 {
+        for k in full.p.col_ptr()[j]..full.p.col_ptr()[j + 1] {
+            if full.p.row_idx()[k] <= j {
+                entries.push((full.p.row_idx()[k], j, full.p.values()[k]));
+            }
+        }
+    }
+    upper.p = CscMatrix::from_triplets(12, 12, entries).unwrap();
+    assert_ne!(full.p, upper.p);
+    assert_eq!(solve(&full, KktForm::Full), solve(&upper, KktForm::Full));
+}
+
+#[test]
+fn scaling_does_not_change_the_solution() {
+    let problem = mixed(5, 16);
+    let expected = solve(&problem, KktForm::Full);
+    for (scaling_iter, scale_cost) in [(0, false), (3, true), (10, true)] {
+        let settings = Settings {
+            scaling_iter,
+            scale_cost,
+            ..Settings::default()
+        };
+        let mut solver = Solver::new(&problem, settings).unwrap();
+        check_optimal(&problem, solver.solve(), 1e-6);
+        let difference = solver.solution().info.primal_objective - expected.info.primal_objective;
+        assert!(difference.abs() < 1e-6);
+    }
+}
+
+#[test]
+fn a_feasible_problem_with_a_large_objective_is_not_reported_as_infeasible() {
+    // From https://github.com/PREDICT-EPFL/piqp/issues/37.
+    let diagonal = [11., 1e7, 11., 1e7, 700., 1000.];
+    let p = diagonal.into_iter().enumerate().map(|(i, v)| (i, i, v));
+    let a = CscMatrix::from_rows(&[
+        [0.9973, -156.3, 0.9973, 154.2, 1., 0.],
+        [-1.619, -1.084e4, 1.612, -1.084e4, 0., 1.],
+    ]);
+    let problem = Problem::new(
+        CscMatrix::from_triplets(6, 6, p).unwrap(),
+        vec![876.8, 0., 876.8, 0., 0., 0.],
+    )
+    .equalities(a, vec![757.8, 1.255])
+    .bounds(
+        vec![-2000., -0.3491, -2000., -0.3491, -INF, -INF],
+        vec![-1e-4, 0.3491, -1e-4, 0.3491, INF, INF],
+    );
+    for scaling_iter in [0, 10] {
+        for scale_cost in [false, true] {
+            let settings = Settings {
+                scaling_iter,
+                scale_cost,
+                ..Settings::default()
+            };
+            let mut solver = Solver::new(&problem, settings).unwrap();
+            let solution = solver.solve();
+            assert_eq!(solution.status, Status::Solved);
+            assert!((solution.info.primal_objective / 1.488237e8 - 1.).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn an_unconstrained_minimum_solves_the_linear_system() {
+    // P x = -c with P = [4 1; 1 3], c = [-6, -7] gives x = [1, 2].
+    let p = CscMatrix::from_rows(&[[4., 1.], [1., 3.]]);
+    let problem = Problem::new(p, vec![-6., -7.]);
+    let solution = solve(&problem, KktForm::Full);
+    check_optimal(&problem, &solution, 1e-7);
+    assert!((solution.x[0] - 1.).abs() < 1e-7 && (solution.x[1] - 2.).abs() < 1e-7);
+}
+
+#[test]
+fn a_linear_program_reaches_its_vertex() {
+    // maximize 3 x₁ + 5 x₂ subject to x₁ ≤ 4, 2 x₂ ≤ 12, 3 x₁ + 2 x₂ ≤ 18, x ≥ 0.
+    let g = CscMatrix::from_rows(&[[1., 0.], [0., 2.], [3., 2.]]);
+    let problem = Problem::new(CscMatrix::zeros(2, 2), vec![-3., -5.])
+        .inequalities(g, vec![-INF; 3], vec![4., 12., 18.])
+        .bounds(vec![0.; 2], vec![INF; 2]);
+    for form in FORMS {
+        let solution = solve(&problem, form);
+        check_optimal(&problem, &solution, 1e-6);
+        assert!((solution.info.primal_objective + 36.).abs() < 1e-6);
+        assert!((solution.x[0] - 2.).abs() < 1e-6 && (solution.x[1] - 6.).abs() < 1e-6);
+        // The published dual solution of this textbook problem is (0, 3/2, 1).
+        for (z, expected) in solution.z_upper.iter().zip([0., 1.5, 1.]) {
+            assert!((z - expected).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn a_problem_without_variables_is_solved() {
+    let problem = Problem::new(CscMatrix::zeros(0, 0), vec![]);
+    for form in FORMS {
+        let solution = solve(&problem, form);
+        assert_eq!(solution.status, Status::Solved);
+        assert_eq!(solution.info.primal_objective, 0.);
+    }
+}
+
+#[test]
+fn contradictory_constraints_are_proven_infeasible() {
+    let identity = || CscMatrix::from_rows(&[[1., 0.], [0., 1.]]);
+    let sum = || CscMatrix::from_rows(&[[1., 1.]]);
+    let free = || Problem::new(identity(), vec![1., -1.]);
+    let twice = CscMatrix::from_rows(&[[1., 1.], [2., 2.]]);
+    let problems = [
+        // Two equalities of the same row.
+        free().equalities(twice, vec![1., 3.]),
+        // A row whose upper limit is below its lower limit.
+        free().inequalities(sum(), vec![2.], vec![1.]),
+        // A variable whose upper limit is below its lower limit.
+        free().bounds(vec![0., 1.], vec![1., 0.]),
+        // x₁ + x₂ = 3 with x ≤ 1.
+        free()
+            .equalities(sum(), vec![3.])
+            .bounds(vec![-INF; 2], vec![1.; 2]),
+        // The same without curvature.
+        Problem::new(CscMatrix::zeros(2, 2), vec![1., 1.])
+            .inequalities(sum(), vec![3.], vec![INF])
+            .bounds(vec![0.; 2], vec![1.; 2]),
+    ];
+    for problem in &problems {
+        for form in FORMS {
+            check_infeasible(problem, &solve(problem, form));
+        }
+    }
+}
+
+#[test]
+fn an_endless_descent_is_reported_with_its_direction() {
+    // The objective falls along x₂, which has no curvature.
+    let p = CscMatrix::from_rows(&[[2., 0.], [0., 0.]]);
+    let sum = CscMatrix::from_rows(&[[1., -1.]]);
+    let problems = [
+        Problem::new(p, vec![1., -1.]).bounds(vec![0.; 2], vec![INF; 2]),
+        // Along x₁ = x₂, which the row allows.
+        Problem::new(CscMatrix::zeros(2, 2), vec![-1., 0.])
+            .inequalities(sum.clone(), vec![-1.], vec![1.])
+            .bounds(vec![0.; 2], vec![INF; 2]),
+        Problem::new(CscMatrix::zeros(2, 2), vec![-1., 0.]).equalities(sum, vec![0.]),
+    ];
+    for problem in &problems {
+        for form in FORMS {
+            check_unbounded(problem, &solve(problem, form));
+        }
+    }
+}
+
+#[test]
+fn an_update_gives_the_solution_of_the_new_problem() {
+    let first = mixed(7, 20);
+    let mut next = first.clone();
+    // Halving the curvature and rows keeps the pattern. The limits move, and
+    // some disappear while others appear.
+    for matrix in [&mut next.p, &mut next.g] {
+        matrix.values_mut().iter_mut().for_each(|v| *v *= 0.5);
+    }
+    next.c.iter_mut().for_each(|c| *c += 0.3);
+    let limits = next.h_lower.iter_mut().zip(&mut next.h_upper);
+    for (i, (lower, upper)) in limits.enumerate() {
+        match i % 5 {
+            0 => (*lower, *upper) = (-3., 3.),
+            4 => (*lower, *upper) = (-INF, INF),
+            _ => (*lower, *upper) = (0.5 * *lower, 0.5 * *upper),
+        }
+    }
+    next.x_lower.iter_mut().step_by(2).for_each(|v| *v = -10.);
+    next.x_upper.iter_mut().step_by(3).for_each(|v| *v = INF);
+    for kkt_form in FORMS {
+        let settings = Settings {
+            kkt_form,
+            ..Settings::default()
+        };
+        let mut solver = Solver::new(&first, settings).unwrap();
+        let before = solver.solve().clone();
+        solver.update(&next).unwrap();
+        check_optimal(&next, solver.solve(), 1e-6);
+        // Nothing of the previous problem remains.
+        assert_eq!(*solver.solution(), solve(&next, kkt_form));
+        solver.update(&first).unwrap();
+        assert_eq!(*solver.solve(), before);
+    }
+}
+
+#[test]
+fn a_rejected_update_keeps_the_previous_problem() {
+    let problem = mixed(2, 10);
+    let mut solver = Solver::new(&problem, Settings::default()).unwrap();
+    let expected = solver.solve().clone();
+
+    let mut other = problem.clone();
+    other.g = CscMatrix::zeros(10, 10);
+    other.c[0] = 100.;
+    assert_eq!(solver.update(&other), Err(Error::Pattern("G")));
+    let mut other = problem.clone();
+    other.b[0] = f64::NAN;
+    assert!(matches!(solver.update(&other), Err(Error::Value(_))));
+    assert_eq!(*solver.solve(), expected);
+}
+
+#[test]
+fn malformed_problems_and_settings_are_rejected() {
+    let problem = || Problem::new(CscMatrix::zeros(2, 2), vec![1., 1.]);
+    let reject = |problem: Problem| Solver::new(&problem, Settings::default()).err();
+    let row = || CscMatrix::from_rows(&[[1., 1.]]);
+    assert!(matches!(
+        reject(problem().equalities(row(), vec![1., 2.])),
+        Some(Error::Dimension {
+            found: 1,
+            expected: 2,
+            ..
+        })
+    ));
+    assert!(matches!(
+        reject(problem().inequalities(row(), vec![0.], vec![])),
+        Some(Error::Dimension { .. })
+    ));
+    for lower in [f64::NAN, INF, 1e30] {
+        let problem = problem().bounds(vec![lower, 0.], vec![INF; 2]);
+        assert!(matches!(reject(problem), Some(Error::Value(_))));
+    }
+    let settings = Settings {
+        tau: 1.,
+        ..Settings::default()
+    };
+    let error = Solver::new(&problem(), settings).err();
+    assert!(matches!(error, Some(Error::Setting("tau", _))));
+}
+
+#[test]
+fn the_iteration_limit_is_respected() {
+    let settings = Settings {
+        max_iter: 2,
+        ..Settings::default()
+    };
+    let mut solver = Solver::new(&mixed(1, 20), settings).unwrap();
+    let solution = solver.solve();
+    assert_eq!(solution.status, Status::MaxIterations);
+    assert_eq!(solution.info.iterations, 2);
+}
+
+#[test]
+fn solvers_can_move_between_threads() {
+    let problem = mixed(4, 12);
+    let expected = solve(&problem, KktForm::Full);
+    let mut solver = Solver::new(&problem, Settings::default()).unwrap();
+    let thread = std::thread::spawn(move || solver.solve().clone());
+    assert_eq!(thread.join().unwrap(), expected);
+}
