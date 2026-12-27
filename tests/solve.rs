@@ -467,6 +467,43 @@ fn a_rejected_update_keeps_the_previous_problem() {
 }
 
 #[test]
+fn new_settings_apply_to_the_next_solve() {
+    let problem = mixed(6, 16);
+    let coarse = Settings {
+        eps_abs: 1e-2,
+        eps_gap_abs: 1e-2,
+        ..Settings::default()
+    };
+    let mut solver = Solver::new(&problem, coarse).unwrap();
+    let few = solver.solve().info.iterations;
+    solver.set_settings(Settings::default()).unwrap();
+    assert_eq!(*solver.settings(), Settings::default());
+    assert_eq!(*solver.solve(), solve(&problem, KktForm::Full));
+    assert!(solver.solution().info.iterations > few);
+
+    for (settings, name) in [
+        (
+            Settings {
+                kkt_form: KktForm::CondenseAll,
+                ..coarse
+            },
+            "kkt_form",
+        ),
+        (
+            Settings {
+                eps_abs: 0.,
+                ..coarse
+            },
+            "eps_abs",
+        ),
+    ] {
+        let error = solver.set_settings(settings).unwrap_err();
+        assert!(matches!(error, Error::Setting(found, _) if found == name));
+        assert_eq!(*solver.settings(), Settings::default());
+    }
+}
+
+#[test]
 fn malformed_problems_and_settings_are_rejected() {
     let problem = || Problem::new(CscMatrix::zeros(2, 2), vec![1., 1.]);
     let reject = |problem: Problem| Solver::new(&problem, Settings::default()).err();

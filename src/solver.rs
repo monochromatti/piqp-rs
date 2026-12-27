@@ -226,6 +226,23 @@ impl Solver {
         Ok(())
     }
 
+    /// The settings in use.
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// Changes the settings of later solves. The scaling follows at the next
+    /// [`update`](Self::update). `kkt_form` cannot change, because it decides the
+    /// pattern of the linear systems.
+    pub fn set_settings(&mut self, settings: Settings) -> Result<(), Error> {
+        settings.validate()?;
+        if settings.kkt_form != self.settings.kkt_form {
+            return Err(Error::Setting("kkt_form", "is fixed at construction"));
+        }
+        self.settings = settings;
+        Ok(())
+    }
+
     /// Solves the current problem from the standard starting point.
     pub fn solve(&mut self) -> &Solution {
         let status = self.iterate();

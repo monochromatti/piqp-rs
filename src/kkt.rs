@@ -42,6 +42,10 @@ use crate::sparse::CscMatrix;
 /// Elimination gives a smaller matrix, which pays off when the rows of the
 /// eliminated constraints have few entries. A row with `r` entries adds a dense
 /// block of `r × r` to the matrix.
+///
+/// It also loses accuracy, because the weights of the eliminated constraints
+/// grow without bound near the solution. This matters most for the equalities
+/// of badly scaled linear programs, some of which only `Full` solves.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KktForm {
     /// Keep all multipliers. A safe choice for every pattern.

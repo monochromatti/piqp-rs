@@ -59,8 +59,8 @@ become infinite or the reverse. Neither `update` nor `solve` allocates memory,
 apart from one buffer per thread that `faer` creates for large or dense problems.
 
 `Settings::kkt_form` selects which multipliers are eliminated before the linear
-systems are factorized. The default keeps all of them. Eliminating the
-constraints pays off when each has few entries.
+systems are factorized. The default keeps all of them, which is the most accurate
+choice. Eliminating the constraints can be faster when each has few entries.
 
 ## Method
 
@@ -84,6 +84,40 @@ The crate differs from the paper in these points:
 
 Some of these follow the C++ solver.
 
+## Results
+
+Both solvers with their default settings, which ask for errors near 10⁻⁸, on one
+thread. The reference is the C++ solver, version 0.8.1.
+
+| Problems | Solved | C++ solved | Time relative to C++ |
+| --- | --- | --- | --- |
+| Maros–Mészáros, 138 quadratic programs | 138 | 138 | 1.19 |
+| Netlib, 94 linear programs | 89 | 86 | 1.44 |
+
+The last column is the geometric mean over the problems that both solve, so the
+crate is slower on a typical small problem. It is faster on large problems with
+much fill in the factorization:
+
+| Problem | Seconds | C++ seconds |
+| --- | --- | --- |
+| CVXQP1_L | 2.7 | 30.9 |
+| CVXQP3_L | 2.5 | 31.4 |
+| CONT-300 | 6.9 | 21.9 |
+| CONT-200 | 2.9 | 8.2 |
+| BOYD2 | 12.5 | 5.3 |
+
+All 138 quadratic objectives agree to a relative 10⁻⁶. Four linear ones do not:
+80bau3b, finnis, pilot and stair. There, this crate agrees with the HiGHS solver.
+The crate reaches the iteration limit on the linear programs cycle, greenbea,
+pilot-ja, pilot-we and pilot87.
+
+Of the 29 infeasible Netlib problems, the crate recognizes 26 as infeasible and
+one, cplex1, as unbounded. It reaches the iteration limit on cplex2 and gran. The
+C++ solver gives the same answers.
+
+[CONTRIBUTING.md](CONTRIBUTING.md) shows how to repeat the measurements. Times
+depend on the machine and were measured once.
+
 ## Limits
 
 - All matrices are sparse. The dense and multistage solvers of the C++ project
@@ -92,6 +126,7 @@ Some of these follow the C++ solver.
 - Every solve starts from the standard starting point, not from the previous
   solution.
 - `P` is not checked for negative curvature.
+- `set_settings` cannot change `kkt_form`, which needs a new `Solver`.
 
 ## Development
 
