@@ -630,18 +630,17 @@ fn a_poor_guess_does_not_prevent_a_solution() {
 fn a_warm_start_that_gets_stuck_starts_again() {
     // The convex sequence nearest to concave data. Many pairs of slack and
     // multiplier are both close to zero, and without a second start this solve
-    // reaches the iteration limit.
+    // reaches the iteration limit. The bounds are far away. Rounding errors in
+    // their multipliers must not hide that the solver is stuck.
     let n = 3000;
     let position = |i: usize| i as f64 / (n - 1) as f64;
     let data = (0..n).map(|i| position(i).sqrt() + 0.1 * (i as f64).sin());
     let identity = CscMatrix::from_triplets(n, n, (0..n).map(|i| (i, i, 1.))).unwrap();
     let curvature = (0..n - 2).flat_map(|i| [(i, i, 1.), (i, i + 1, -2.), (i, i + 2, 1.)]);
     let g = CscMatrix::from_triplets(n - 2, n, curvature).unwrap();
-    let mut problem = Problem::new(identity, data.map(|v| -v).collect()).inequalities(
-        g,
-        vec![0.; n - 2],
-        vec![INF; n - 2],
-    );
+    let mut problem = Problem::new(identity, data.map(|v| -v).collect())
+        .inequalities(g, vec![0.; n - 2], vec![INF; n - 2])
+        .bounds(vec![-1e6; n], vec![1e6; n]);
     let mut solver = Solver::new(&problem, Settings::default()).unwrap();
     let last = solver.solve().clone();
     for (i, c) in problem.c.iter_mut().enumerate() {
