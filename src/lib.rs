@@ -13,7 +13,7 @@ mod sparse;
 pub use kkt::KktForm;
 pub use problem::{INFINITE, Problem};
 pub use settings::Settings;
-pub use solver::{Info, Solution, Solver, Status};
+pub use solver::{Guess, Info, Multipliers, Solution, Solver, Status};
 pub use sparse::CscMatrix;
 
 /// Why a problem or its settings were rejected.

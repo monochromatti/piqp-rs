@@ -33,6 +33,9 @@ pub struct Settings {
     pub eps_dual_infeasible: f64,
     /// Newton steps before giving up.
     pub max_iter: usize,
+    /// Whether [`Solver::solve`](crate::Solver::solve) starts from the last solution.
+    /// This saves iterations when a problem differs little from the previous one.
+    pub warm_start: bool,
     /// Which multipliers are eliminated from the linear systems.
     pub kkt_form: KktForm,
     /// Passes of Ruiz equilibration. Zero solves the problem unscaled.
@@ -66,6 +69,7 @@ impl Default for Settings {
             eps_primal_infeasible: 1e-4,
             eps_dual_infeasible: 1e-4,
             max_iter: 250,
+            warm_start: false,
             kkt_form: KktForm::Full,
             scaling_iter: 10,
             scale_cost: false,

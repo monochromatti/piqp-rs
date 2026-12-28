@@ -552,3 +552,204 @@ fn solvers_can_move_between_threads() {
     let thread = std::thread::spawn(move || solver.solve().clone());
     assert_eq!(thread.join().unwrap(), expected);
 }
+
+/// Changes the costs, and moves the feasible points and thus all limits, by about
+/// `size` times their magnitude.
+fn change(problem: &Problem, x: &[f64], size: f64, seed: u64) -> Problem {
+    let mut random = Random(seed);
+    let mut next = problem.clone();
+    next.c
+        .iter_mut()
+        .for_each(|c| *c *= 1. + size * random.signed());
+    let shift: Vec<f64> = x.iter().map(|x| size * x * random.signed()).collect();
+    let add = |values: &mut [f64], change: &[f64]| {
+        values.iter_mut().zip(change).for_each(|(v, d)| *v += d);
+    };
+    let rows = times(&problem.g, &shift);
+    add(&mut next.b, &times(&problem.a, &shift));
+    add(&mut next.h_lower, &rows);
+    add(&mut next.h_upper, &rows);
+    add(&mut next.x_lower, &shift);
+    add(&mut next.x_upper, &shift);
+    next
+}
+
+#[test]
+fn a_warm_start_saves_iterations_after_a_small_change() {
+    for kkt_form in FORMS {
+        let (mut cold, mut from_last, mut from_x) = (0, 0, 0);
+        for seed in 0..10 {
+            let problem = mixed(seed, 30);
+            let settings = Settings {
+                kkt_form,
+                warm_start: true,
+                ..Settings::default()
+            };
+            let mut solver = Solver::new(&problem, settings).unwrap();
+            let last = solver.solve().clone();
+            assert_eq!(last, solve(&problem, kkt_form), "the first solve is cold");
+
+            let next = change(&problem, &last.x, 1e-3, seed);
+            let expected = solve(&next, kkt_form);
+            solver.update(&next).unwrap();
+            for (guess, count) in [(None, &mut from_last), (Some(&last.x), &mut from_x)] {
+                let solution = match guess {
+                    None => solver.solve(),
+                    Some(x) => solver.solve_from(x).unwrap(),
+                };
+                check_optimal(&next, solution, 1e-6);
+                let error = solution.info.primal_objective - expected.info.primal_objective;
+                assert!(error.abs() < 1e-6);
+                *count += solution.info.iterations;
+            }
+            cold += expected.info.iterations;
+        }
+        assert!(2 * from_last < cold, "{from_last} of {cold}");
+        assert!(from_x < cold, "{from_x} of {cold}");
+    }
+}
+
+#[test]
+fn a_warm_start_follows_limits_that_appear_and_disappear() {
+    let first = mixed(9, 20);
+    let settings = Settings {
+        warm_start: true,
+        ..Settings::default()
+    };
+    let mut solver = Solver::new(&first, settings).unwrap();
+    solver.solve();
+    let mut next = first.clone();
+    for (i, (lower, upper)) in next.h_lower.iter_mut().zip(&mut next.h_upper).enumerate() {
+        match i % 5 {
+            0 => (*lower, *upper) = (-3., 3.),
+            4 => (*lower, *upper) = (-INF, INF),
+            _ => {}
+        }
+    }
+    for problem in [&next, &first, &next] {
+        solver.update(problem).unwrap();
+        check_optimal(problem, solver.solve(), 1e-6);
+    }
+}
+
+#[test]
+fn a_poor_guess_does_not_prevent_a_solution() {
+    for seed in 0..5 {
+        let problem = mixed(seed, 20);
+        let mut solver = Solver::new(&problem, Settings::default()).unwrap();
+        let solution = solver.solve().clone();
+        let mut random = Random(seed);
+        let mut junk = solution.clone();
+        for values in [
+            &mut junk.x,
+            &mut junk.y,
+            &mut junk.z_lower,
+            &mut junk.z_upper,
+            &mut junk.x_lower_z,
+            &mut junk.x_upper_z,
+        ] {
+            values.iter_mut().for_each(|v| *v = 1e3 * random.signed());
+        }
+        check_optimal(&problem, solver.solve_from(&junk).unwrap(), 1e-6);
+        check_optimal(&problem, solver.solve_from(&junk.x).unwrap(), 1e-6);
+    }
+}
+
+#[test]
+fn a_warm_start_that_gets_stuck_starts_again() {
+    // The convex sequence nearest to concave data. Many pairs of slack and
+    // multiplier are both close to zero, and without a second start this solve
+    // reaches the iteration limit.
+    let n = 3000;
+    let position = |i: usize| i as f64 / (n - 1) as f64;
+    let data = (0..n).map(|i| position(i).sqrt() + 0.1 * (i as f64).sin());
+    let identity = CscMatrix::from_triplets(n, n, (0..n).map(|i| (i, i, 1.))).unwrap();
+    let curvature = (0..n - 2).flat_map(|i| [(i, i, 1.), (i, i + 1, -2.), (i, i + 2, 1.)]);
+    let g = CscMatrix::from_triplets(n - 2, n, curvature).unwrap();
+    let mut problem = Problem::new(identity, data.map(|v| -v).collect()).inequalities(
+        g,
+        vec![0.; n - 2],
+        vec![INF; n - 2],
+    );
+    let mut solver = Solver::new(&problem, Settings::default()).unwrap();
+    let last = solver.solve().clone();
+    for (i, c) in problem.c.iter_mut().enumerate() {
+        *c *= 1. + 0.1 * (7. * i as f64).cos();
+    }
+    solver.update(&problem).unwrap();
+    let cold = solver.solve().info;
+    let warm = solver.solve_from(&last).unwrap();
+    assert_eq!(warm.status, Status::Solved);
+    let error = warm.info.primal_objective - cold.primal_objective;
+    assert!(error.abs() < 1e-6, "{error}");
+    let (steps, limit) = (warm.info.iterations, cold.iterations + 20);
+    assert!(cold.iterations < steps && steps < limit, "{steps}");
+}
+
+#[test]
+fn infeasibility_is_proven_from_a_warm_start() {
+    let sum = CscMatrix::from_rows(&[[1., 1.]]);
+    let identity = CscMatrix::from_rows(&[[1., 0.], [0., 1.]]);
+    let feasible = Problem::new(identity, vec![1., -1.])
+        .inequalities(sum, vec![1.], vec![INF])
+        .bounds(vec![0.; 2], vec![1.; 2]);
+    let mut infeasible = feasible.clone();
+    infeasible.h_lower[0] = 3.;
+    for kkt_form in FORMS {
+        let settings = Settings {
+            kkt_form,
+            warm_start: true,
+            ..Settings::default()
+        };
+        let mut solver = Solver::new(&feasible, settings).unwrap();
+        check_optimal(&feasible, solver.solve(), 1e-6);
+        solver.update(&infeasible).unwrap();
+        check_infeasible(&infeasible, solver.solve());
+        // A proof is no starting point, so this solve is cold.
+        solver.update(&feasible).unwrap();
+        assert_eq!(*solver.solve(), solve(&feasible, kkt_form));
+    }
+}
+
+#[test]
+fn a_malformed_guess_is_rejected() {
+    let problem = mixed(1, 10);
+    let mut solver = Solver::new(&problem, Settings::default()).unwrap();
+    let solution = solver.solve().clone();
+    let error = solver.solve_from(&solution.x[1..]).unwrap_err();
+    assert!(matches!(
+        error,
+        Error::Dimension {
+            found: 9,
+            expected: 10,
+            ..
+        }
+    ));
+    let mut guess = solution.clone();
+    guess.z_upper.push(0.);
+    let error = solver.solve_from(&guess).unwrap_err();
+    assert!(matches!(error, Error::Dimension { found: 11, .. }));
+    let mut guess = solution.clone();
+    guess.y[0] = f64::NAN;
+    let error = solver.solve_from(&guess).unwrap_err();
+    assert!(matches!(error, Error::Value(_)));
+    assert_eq!(*solver.solution(), solution);
+}
+
+#[test]
+fn a_problem_without_limits_starts_from_a_guess() {
+    let p = CscMatrix::from_rows(&[[4., 1.], [1., 3.]]);
+    let a = CscMatrix::from_rows(&[[1., 1.]]);
+    let problem = Problem::new(p, vec![-6., -7.]).equalities(a, vec![2.]);
+    for form in FORMS {
+        let expected = solve(&problem, form);
+        let settings = Settings {
+            kkt_form: form,
+            ..Settings::default()
+        };
+        let mut solver = Solver::new(&problem, settings).unwrap();
+        check_optimal(&problem, solver.solve_from(&[5., -5.]).unwrap(), 1e-6);
+        check_optimal(&problem, solver.solve_from(&expected).unwrap(), 1e-6);
+        assert!(solver.solution().info.iterations <= 1);
+    }
+}

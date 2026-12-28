@@ -26,6 +26,7 @@ The public API is re-exported from `lib.rs`. The implementation is under `src`:
 | `settings` | Accuracy, limits and tuning. |
 | `scaled` | The one-sided, equilibrated problem, and errors in the caller's units. |
 | `solver` | The iterations, stopping rules and proofs of infeasibility. |
+| `solver::start` | The starting point, cold or from a guess. |
 | `kkt` | The linear system of a step and its reduction to a sparse matrix. |
 | `ldlt` | Sparse factorization by `faer`. |
 
@@ -56,3 +57,6 @@ nix develop -c uv run scripts/benchmark.py --time-limit 30 ../piqp/tests/data/ne
 `--set KEY=VALUE` changes a setting of this crate. The keys are listed in
 `examples/benchmark.rs`. The script installs the C++ solver as a Python package
 for comparison. The crate itself does not use it.
+
+`cargo run --release --example predictive_control` compares cold and warm starts
+on a sequence of similar problems.

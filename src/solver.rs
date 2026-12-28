@@ -16,9 +16,12 @@
 //! the linear system solvable for dependent constraints and for `P = 0`, and they
 //! vanish when the centre follows the iterates.
 
+mod start;
+
 use crate::kkt::{KktSystem, Point};
 use crate::scaled::{Limit, ScaledProblem, largest};
 use crate::{Error, Problem, Settings};
+pub use start::{Guess, Multipliers};
 
 /// How a solve ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +49,7 @@ pub enum Status {
 /// Progress of a solve, in the units of the problem.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Info {
-    /// Newton steps taken.
+    /// Newton steps taken, including those before a restart.
     pub iterations: usize,
     /// `½ xᵀ P x + cᵀ x`.
     pub primal_objective: f64,
@@ -162,6 +165,9 @@ const FAR_FROM_CENTRE: f64 = 0.9;
 const STALLED_STEPS: usize = 7;
 /// How much farther out than the iterate a proof of infeasibility must reach.
 const PROOF_MARGIN: f64 = 10.;
+/// A warm-started solve is stuck when the products `s z` could add up to no more
+/// than this share of the duality gap allowed.
+const STUCK: f64 = 1e-6;
 /// Factorizations with increased `ρ` and `δ` before giving up.
 const FACTORIZATIONS: usize = 10;
 
@@ -243,11 +249,46 @@ impl Solver {
         Ok(())
     }
 
-    /// Solves the current problem from the standard starting point.
+    /// Solves the current problem from the standard starting point. With
+    /// [`Settings::warm_start`], starts from the last solution instead, if there is
+    /// one.
     pub fn solve(&mut self) -> &Solution {
-        let status = self.iterate();
-        self.store(status);
-        &self.solution
+        let warm = self.settings.warm_start && self.solution.status == Status::Solved;
+        if warm {
+            Guess::from(&self.solution).load(&self.problem, &mut self.point);
+        }
+        self.run(warm)
+    }
+
+    /// Solves the current problem from a guess, such as the solution of a similar
+    /// problem. A close guess saves iterations.
+    ///
+    /// If the solver gets stuck on the way from the guess, it starts again from the
+    /// standard starting point. `max_iter` limits the sum of both attempts, so a
+    /// poor guess can take more iterations than [`solve`](Self::solve) and, for
+    /// hard problems, reach the limit.
+    ///
+    /// ```
+    /// use piqp::{CscMatrix, Problem, Settings, Solver, Status};
+    ///
+    /// // minimize ½ x² - x subject to x ≤ 3
+    /// let problem = Problem::new(CscMatrix::from_rows(&[[1.]]), vec![-1.])
+    ///     .bounds(vec![f64::NEG_INFINITY], vec![3.]);
+    /// let mut solver = Solver::new(&problem, Settings::default())?;
+    /// let solution = solver.solve_from(&[0.9])?;
+    /// assert_eq!(solution.status, Status::Solved);
+    /// assert!((solution.x[0] - 1.).abs() < 1e-7);
+    /// # Ok::<(), piqp::Error>(())
+    /// ```
+    pub fn solve_from<'a>(&mut self, guess: impl Into<Guess<'a>>) -> Result<&Solution, Error> {
+        let guess = guess.into();
+        guess.validate(&self.problem)?;
+        guess.load(&self.problem, &mut self.point);
+        if guess.multipliers.is_none() {
+            self.reset();
+            self.estimate_multipliers();
+        }
+        Ok(self.run(true))
     }
 
     /// The result of the last solve.
@@ -255,19 +296,46 @@ impl Solver {
         &self.solution
     }
 
-    /// Algorithm 1 of the paper.
-    fn iterate(&mut self) -> Status {
-        let settings = self.settings;
+    /// Solves from the guess in `point` if `warm`. Without a guess, or if that attempt
+    /// fails, solves from the standard starting point.
+    ///
+    /// The second attempt is needed because `s` and `z` of a pair can both be close
+    /// to zero near a guess. If the new solution needs one of them, it may be unable
+    /// to grow again. The cold start keeps all pairs away from zero for longer.
+    fn run(&mut self, warm: bool) -> &Solution {
+        self.info = Info::default();
+        let mut status = Status::NumericalFailure;
+        if warm {
+            self.reset();
+            self.warm_start();
+            status = self.iterate(warm);
+        }
+        if status == Status::NumericalFailure {
+            self.reset();
+            if self.cold_start() {
+                status = self.iterate(false);
+            }
+        }
+        self.store(status);
+        &self.solution
+    }
+
+    /// Restores the first proximal weights and forgets numerical difficulties.
+    fn reset(&mut self) {
         self.info = Info {
-            rho: settings.rho_init,
-            delta: settings.delta_init,
+            iterations: self.info.iterations,
+            rho: self.settings.rho_init,
+            delta: self.settings.delta_init,
             ..Info::default()
         };
-        self.refine = settings.always_refine;
-        self.floor = settings.reg_min;
-        if !self.start() {
-            return Status::NumericalFailure;
-        }
+        self.refine = self.settings.always_refine;
+        self.floor = self.settings.reg_min;
+    }
+
+    /// Algorithm 1 of the paper, from the starting point in `point`. After a warm
+    /// start, being stuck counts as a numerical failure.
+    fn iterate(&mut self, warm: bool) -> Status {
+        let settings = self.settings;
         self.centre.x.copy_from_slice(&self.point.x);
         self.centre_multipliers();
         self.evaluate();
@@ -276,11 +344,12 @@ impl Solver {
         // Steps in which the centre of the variables or multipliers stayed.
         let mut stalled = [0usize; 2];
         let mut previous = self.info;
+        let mut steps = 0;
         loop {
             if self.accurate_primal() && self.accurate_dual() && self.accurate_gap() {
                 return Status::Solved;
             }
-            if self.info.iterations > 0 {
+            if steps > 0 {
                 if self.primal_infeasible(&previous) {
                     return Status::PrimalInfeasible;
                 }
@@ -305,7 +374,11 @@ impl Solver {
             if self.info.iterations == settings.max_iter {
                 return Status::MaxIterations;
             }
+            if warm && steps > 0 && self.stuck(&previous) {
+                return Status::NumericalFailure;
+            }
             self.info.iterations += 1;
+            steps += 1;
 
             for z in self.point.z.iter_mut().filter(|z| **z < f64::EPSILON) {
                 *z += f64::EPSILON;
@@ -343,7 +416,7 @@ impl Solver {
             self.evaluate();
             let (info, floor) = (self.info, self.floor);
             let weaken = |weight: f64, share: f64| ((1. - share * decrease) * weight).max(floor);
-            let early = info.iterations < 5;
+            let early = steps < 5;
             if info.dual_residual < PROGRESS * previous.dual_residual
                 || self.accurate_dual()
                 || info.rho == settings.reg_min_stalled
@@ -372,7 +445,7 @@ impl Solver {
     }
 }
 
-/// The starting point and the Newton steps.
+/// The Newton steps.
 impl Solver {
     /// Factorizes at the current point and runs `solve`. If either fails, starts
     /// to refine linear solves, and then strengthens the proximal terms.
@@ -395,55 +468,6 @@ impl Solver {
             self.refine = true;
         }
         false
-    }
-
-    /// Chooses the starting point. One linear solve with `s = z = 1` minimizes the
-    /// objective plus penalties on the constraints and slacks. It gives
-    /// `s = -z`, so the signs still have to be corrected.
-    ///
-    /// The paper shifts all entries of `s` and `z` by the most negative one, after
-    /// which one large violation has moved every entry far away. Here the mean
-    /// product `μ` after such a shift is used as a target: each pair keeps its
-    /// difference `v = z - s` and gets the product `μ`, so `z` is the positive root of
-    /// `z² - v z = μ`.
-    fn start(&mut self) -> bool {
-        self.point.s.fill(1.);
-        self.point.z.fill(1.);
-        let solved = self.with_factorization(|solver| {
-            for (r, c) in solver.rhs.x.iter_mut().zip(&solver.problem.c) {
-                *r = -c;
-            }
-            solver.rhs.y.copy_from_slice(&solver.problem.b);
-            solver.rhs.z.copy_from_slice(&solver.problem.h);
-            solver.rhs.s.fill(0.);
-            solver
-                .kkt
-                .solve(&solver.problem, &solver.rhs, &mut solver.step)
-        });
-        if !solved {
-            return false;
-        }
-        let (point, step) = (&mut self.point, &self.step);
-        point.x.copy_from_slice(&step.x);
-        point.y.copy_from_slice(&step.y);
-        if step.z.is_empty() {
-            return true;
-        }
-        let shift = |values: &[f64]| values.iter().fold(0f64, |shift, v| shift.max(-v));
-        let (shift_s, shift_z) = (shift(&step.s), shift(&step.z));
-        let products = step.s.iter().zip(&step.z);
-        let sum: f64 = products.map(|(s, z)| (s + shift_s) * (z + shift_z)).sum();
-        let mu = (sum / step.z.len() as f64).max(1e-10);
-        for ((s, z), &v) in point.s.iter_mut().zip(&mut point.z).zip(&step.z) {
-            // The larger root first, which adds numbers of the same sign.
-            let root = (v.abs() + (v * v + 4. * mu).sqrt()) / 2.;
-            (*z, *s) = if v > 0. {
-                (root, mu / root)
-            } else {
-                (mu / root, root)
-            };
-        }
-        true
     }
 
     /// `rhs = residual` plus the forces of the proximal terms.
@@ -615,13 +639,19 @@ impl Solver {
         self.info.dual_residual <= eps_abs + eps_rel * self.magnitudes.dual
     }
     fn accurate_gap(&self) -> bool {
-        let Settings {
-            eps_gap_abs,
-            eps_gap_rel,
-            ..
-        } = self.settings;
-        let allowed = eps_gap_abs + eps_gap_rel * self.magnitudes.gap;
-        !self.settings.check_duality_gap || self.info.duality_gap <= allowed
+        !self.settings.check_duality_gap || self.info.duality_gap <= self.allowed_gap()
+    }
+    fn allowed_gap(&self) -> f64 {
+        self.settings.eps_gap_abs + self.settings.eps_gap_rel * self.magnitudes.gap
+    }
+
+    /// Whether all products `s z` are negligible, and yet the duality gap is not and
+    /// falls slowly. Further steps then hardly move the pairs.
+    fn stuck(&self, previous: &Info) -> bool {
+        let sum = dot(&self.point.s, &self.point.z) / self.problem.cost_scale;
+        !self.point.z.is_empty()
+            && sum < STUCK * self.allowed_gap()
+            && self.info.duality_gap > 0.5 * previous.duality_gap
     }
 
     /// Whether the change of the multipliers proves by Farkas' lemma that no point
