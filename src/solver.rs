@@ -240,13 +240,19 @@ impl Solver {
         }
         for step in 1..=settings.max_iter {
             self.state.iterations = step;
+            // Keeps divisions by `z` safe. The raised products count in the `μ` before
+            // the step but not in the one after it.
+            for z in self.point.z.iter_mut().filter(|z| **z < f64::EPSILON) {
+                *z += f64::EPSILON;
+            }
+            let mu = self.point.mean_product();
             let near = self.near_center();
             if near == [true; 2] && self.state.stalled() {
                 // Give up some stability of the factorization.
                 self.state.floor = settings.reg_min_stalled;
                 self.state.stalled = [0; 2];
             }
-            if !self.factorized(Self::newton_step) {
+            if !self.factorized(|solver| solver.newton_step(mu)) {
                 return Status::NumericalFailure;
             }
             self.move_point();
@@ -265,7 +271,7 @@ impl Solver {
             let weakest = self.state.weights.map(|v| v == settings.reg_min_stalled);
             let progress = [0, 1].map(|i| fell[i] || accurate[i] || weakest[i]);
             let near = near.map(|near| near || step < 5);
-            self.state.weaken(progress, near, last.mu);
+            self.state.weaken(progress, near, mu);
             self.recenter(progress);
             // A solved subproblem calls for a new center even if the errors stall. The
             // steps between centers then tend to a proof of infeasibility.
@@ -322,7 +328,7 @@ impl Solver {
 
     /// Mehrotra's predictor and corrector: a first step towards `s z = 0` shows how
     /// much the products can shrink and what a linear step leaves of them.
-    fn newton_step(&mut self) -> bool {
+    fn newton_step(&mut self, mu: f64) -> bool {
         self.set_proximal_residual();
         let Self {
             problem,
@@ -345,7 +351,6 @@ impl Solver {
         let (a, b) = (longest_step(s, ds, tau), longest_step(z, dz, tau));
         let products = (0..s.len()).map(|k| (s[k] + a * ds[k]) * (z[k] + b * dz[k]));
         let mean = products.sum::<f64>() / s.len() as f64;
-        let mu = self.state.quality.mu;
         let sigma = (mean / mu).clamp(0., 1.).powi(3);
         for k in 0..s.len() {
             rhs.s[k] += sigma * mu - ds[k] * dz[k];
@@ -369,8 +374,7 @@ impl Solver {
         }
     }
 
-    /// Takes the step, with one length for `(x, s)` and one for `(y, z)`. Divisions by
-    /// `z` stay safe.
+    /// Takes the step, with one length for `(x, s)` and one for `(y, z)`.
     fn move_point(&mut self) {
         let (point, step, tau) = (&mut self.point, &self.step, self.settings.tau);
         let primal = longest_step(&point.s, &step.s, tau);
@@ -385,9 +389,6 @@ impl Solver {
             for (v, dv) in zip(v, step) {
                 *v += length * dv;
             }
-        }
-        for z in point.z.iter_mut().filter(|z| **z < f64::EPSILON) {
-            *z += f64::EPSILON;
         }
     }
 

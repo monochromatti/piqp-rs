@@ -122,8 +122,8 @@ The comparison uses the [C++ solver](https://github.com/PREDICT-EPFL/piqp), vers
 
 | Test set | Problems | Solved | Solved by C++ | Time relative to C++ |
 | --- | ---: | ---: | ---: | ---: |
-| Maros–Mészáros (quadratic) | 138 | **138** | **138** | 1.19 |
-| Netlib (linear) | 94 | **90** | 86 | 1.46 |
+| Maros–Mészáros (quadratic) | 138 | **138** | **138** | 1.22 |
+| Netlib (linear) | 94 | **90** | 86 | 1.45 |
 
 The last column is the geometric mean over the problems that both solve. A
 typical small problem takes slightly longer than in C++. Large problems with
@@ -131,11 +131,11 @@ much fill in the factorization are often faster:
 
 | Problem | piqp-rs | C++ |
 | --- | ---: | ---: |
-| CVXQP3_L | **2.5 s** | 39.2 s |
-| CVXQP1_L | **2.6 s** | 29.8 s |
-| CONT-300 | **6.8 s** | 22.8 s |
-| CONT-200 | **2.9 s** | 7.1 s |
-| BOYD2 | 18.3 s | **5.3 s** |
+| CVXQP3_L | **2.8 s** | 44.6 s |
+| CVXQP1_L | **2.7 s** | 32.8 s |
+| CONT-300 | **6.7 s** | 23.0 s |
+| CONT-200 | **3.4 s** | 7.9 s |
+| BOYD2 | 20.3 s | **5.8 s** |
 
 <details>
 <summary>Details</summary>

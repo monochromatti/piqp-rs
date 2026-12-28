@@ -23,7 +23,7 @@
 mod optimality;
 
 use crate::problem::INFINITE;
-use crate::sparse::largest;
+use crate::sparse::{dot, largest};
 use crate::{CscMatrix, Error, Problem, Settings, Solution};
 pub(crate) use optimality::{Quality, Violation};
 use std::iter::zip;
@@ -62,6 +62,11 @@ impl Point {
     pub fn resize(&mut self, problem: &ScaledProblem) {
         self.z.resize(problem.limits.len(), 0.);
         self.s.resize(problem.limits.len(), 0.);
+    }
+
+    /// The mean product `μ = sᵀ z / m`, which is zero without limits.
+    pub fn mean_product(&self) -> f64 {
+        dot(&self.s, &self.z) / self.s.len().max(1) as f64
     }
 
     /// Becomes `a - b`, except for the slacks.

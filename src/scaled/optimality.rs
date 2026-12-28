@@ -23,7 +23,7 @@ pub(crate) struct Quality {
     pub primal: Violation,
     /// Of `xᵀ P x + cᵀ x + bᵀ y + hᵀ z = 0`, the difference of the objectives.
     pub gap: Violation,
-    /// The mean product `μ = sᵀ z / m` in scaled units.
+    /// [`Point::mean_product`], in scaled units.
     pub mu: f64,
 }
 
@@ -90,7 +90,7 @@ impl ScaledProblem {
                 size: (primal_objective - dual_objective).abs(),
                 terms: max(&terms),
             },
-            mu: dot(&v.s, &v.z) / v.s.len().max(1) as f64,
+            mu: v.mean_product(),
         }
     }
 
