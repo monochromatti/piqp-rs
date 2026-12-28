@@ -1,0 +1,29 @@
+[package]
+name = "piqp"
+description = "Proximal interior-point solver for convex quadratic programs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT AND BSD-2-Clause"
+repository = "https://github.com/monochromatti/piqp-rs"
+readme = "README.md"
+include = ["/src/**", "/tests/**", "/examples/**", "/README.md", "/LICENSE", "/LICENSE-PIQP"]
+
+[dependencies]
+faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg"] }
+thiserror = "2"
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.release]
+debug = "line-tables-only"
+lto = "thin"
+
+[lints.rust]
+missing_docs = "warn"
+
+[lints.clippy]
+# Loops over an index read like the equations.
+needless_range_loop = "allow"

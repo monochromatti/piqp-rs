@@ -1,0 +1,38 @@
+name: Rust
+on:
+  push:
+    branches: [main]
+    paths: &paths ['Cargo.*', 'rust-toolchain.toml', 'flake.*', 'src/**', 'tests/**', 'examples/**', '.github/workflows/rust.yml']
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+env:
+  # Debug information and incremental state enlarge the cache and slow linking.
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: cachix/install-nix-action@v32.0.0
+      # Holds the Rust toolchain, which cache.nixos.org does not serve.
+      # Without the secret the cache is read-only.
+      - uses: cachix/cachix-action@v18
+        with:
+          name: monochromatti
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - name: Format
+        run: nix develop -c cargo fmt --all --check
+      - name: Clippy
+        run: nix develop -c cargo clippy --all-targets -- -D warnings
+      - name: Tests
+        run: nix develop -c cargo nextest run
+      - name: Documentation examples
+        run: nix develop -c cargo test --doc
