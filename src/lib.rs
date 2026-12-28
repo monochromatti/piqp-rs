@@ -10,6 +10,7 @@ mod settings;
 mod solution;
 mod solver;
 mod sparse;
+mod vector;
 
 pub use kkt::KktForm;
 pub use problem::{INFINITE, Problem};

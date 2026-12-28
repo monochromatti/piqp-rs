@@ -405,6 +405,13 @@ fn an_update_gives_the_solution_of_the_new_problem() {
     }
     next.x_lower.iter_mut().step_by(2).for_each(|v| *v = -10.);
     next.x_upper.iter_mut().step_by(3).for_each(|v| *v = INF);
+    // The matrices of the second problem with the vectors of the first.
+    let last = Problem {
+        p: next.p.clone(),
+        a: next.a.clone(),
+        g: next.g.clone(),
+        ..first.clone()
+    };
     for kkt_form in FORMS {
         let settings = Settings {
             kkt_form,
@@ -416,6 +423,8 @@ fn an_update_gives_the_solution_of_the_new_problem() {
         check_optimal(&next, solver.solve(), 1e-6);
         // Nothing of the previous problem remains.
         assert_eq!(*solver.solution(), solve(&next, kkt_form));
+        solver.update(&last).unwrap();
+        assert_eq!(*solver.solve(), solve(&last, kkt_form));
         solver.update(&first).unwrap();
         assert_eq!(*solver.solve(), before);
     }

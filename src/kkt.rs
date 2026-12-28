@@ -36,8 +36,9 @@
 
 use crate::Error;
 use crate::ldlt::Ldlt;
-use crate::scaled::{Point, ScaledProblem};
-use crate::sparse::{CscMatrix, largest};
+use crate::scaled::{Limit, Point, ScaledProblem};
+use crate::sparse::CscMatrix;
+use crate::vector::{all_finite, largest};
 use std::iter::zip;
 use std::mem::{replace, swap};
 use std::ops::Range;
@@ -72,14 +73,21 @@ struct Block {
     /// `δ` for `A` and `1/d` for `G`. Infinite for a row without limits, which has no
     /// force.
     compliance: Vec<f64>,
+    /// The places in the factorized matrix of the entries of `B`, or of the products
+    /// `B_ri B_rj` with `i ≤ j` if `ν` is eliminated, row by row.
+    places: Vec<u32>,
+    /// Those products.
+    products: Vec<f64>,
 }
 
 pub(crate) struct KktSystem {
     factors: Ldlt,
-    /// The position in the factorized matrix of each of its terms.
-    position: Vec<usize>,
-    /// Order of the factorized matrix.
-    size: usize,
+    /// The terms of the factorized matrix that only a new problem changes: all but
+    /// `ρ + β² d` and those with a compliance.
+    constant: Vec<f64>,
+    /// The places in the factorized matrix of the entries of `P` and of the diagonal.
+    hessian: Vec<u32>,
+    diagonal: Vec<u32>,
     /// Of `A` and `G`.
     blocks: [Block; 2],
     /// `ρ + β² d` for each variable.
@@ -92,9 +100,9 @@ pub(crate) struct KktSystem {
     limit_weight: Vec<f64>,
     row_weight: Vec<f64>,
     row_load: Vec<f64>,
-    /// `s` and `z` of the last factorization.
+    /// `s` and `1/z` of the last factorization.
     s: Vec<f64>,
-    z: Vec<f64>,
+    z_inverse: Vec<f64>,
 
     /// Vectors `(Δx, Δy, ν)` of the reduced system.
     rhs: Vec<f64>,
@@ -112,35 +120,89 @@ impl KktSystem {
             KktForm::CondenseInequalities => (0..p, p..p + m, p),
             KktForm::CondenseAll => (0..p, p..p + m, 0),
         };
-        let blocks = [y, force].map(|range| Block {
-            eliminated: range.end > kept,
-            compliance: vec![1.; range.len()],
-            range,
-        });
-        let curvature = vec![0.; n];
-        let mut places = Vec::new();
-        for_each_term(problem, &curvature, &blocks, 0., |i, j, _| {
-            places.push((i, j));
-        });
-        let (pattern, position) = CscMatrix::from_places(n + kept, n + kept, places);
+        // The terms of the matrix: `P`, both blocks and the diagonal.
+        let hessian = problem.hessian.entries().map(|(i, j, _)| (i, j));
+        let mut terms: Vec<_> = hessian.collect();
+        let mut ends = [0; 2];
+        for (end, (range, rows)) in zip(&mut ends, [(&y, &problem.at), (&force, &problem.gt)]) {
+            if range.end > kept {
+                for_each_product(rows, |i, j, _| terms.push((i, j)));
+            } else {
+                terms.extend(rows.entries().map(|(j, r, _)| (j, n + range.start + r)));
+            }
+            *end = terms.len();
+        }
+        terms.extend((0..n + kept).map(|k| (k, k)));
+
+        let (pattern, position) = CscMatrix::from_places(n + kept, n + kept, terms);
+        let (mut factors, place) = Ldlt::new(&pattern)?;
+        let places: Vec<u32> = position.into_iter().map(|k| place[k]).collect();
+        let block = |range: Range<usize>, places: &[u32]| {
+            let eliminated = range.end > kept;
+            Block {
+                eliminated,
+                compliance: vec![1.; range.len()],
+                places: places.to_vec(),
+                products: vec![0.; if eliminated { places.len() } else { 0 }],
+                range,
+            }
+        };
+        let start = problem.hessian.nnz();
         let (limits, unknowns) = (2 * (m + n), || vec![0.; n + p + m]);
-        Ok(Self {
-            factors: Ldlt::new(&pattern)?,
-            position,
-            size: n + kept,
-            blocks,
-            curvature,
+        let mut system = Self {
+            constant: vec![0.; factors.values_mut().len()],
+            factors,
+            hessian: places[..start].to_vec(),
+            diagonal: places[ends[1]..].to_vec(),
+            blocks: [
+                block(y, &places[start..ends[0]]),
+                block(force, &places[ends[0]..ends[1]]),
+            ],
+            curvature: vec![0.; n],
             shift: 0.,
             limit_weight: Vec::with_capacity(limits),
             row_weight: vec![0.; m + n],
             row_load: vec![0.; m + n],
             s: Vec::with_capacity(limits),
-            z: Vec::with_capacity(limits),
+            z_inverse: Vec::with_capacity(limits),
             rhs: unknowns(),
             solution: unknowns(),
             correction: unknowns(),
             error: unknowns(),
-        })
+        };
+        system.update(problem);
+        Ok(system)
+    }
+
+    /// Takes the values of the problem. Its patterns must be those of the first one.
+    pub fn update(&mut self, problem: &ScaledProblem) {
+        self.constant.fill(0.);
+        for (&place, v) in zip(&self.hessian, problem.hessian.values()) {
+            self.constant[place as usize] += v;
+        }
+        // A row without limits is not part of the system: it becomes `-ν = 0`.
+        let limited = &mut self.row_load;
+        limited.fill(0.);
+        for limit in &problem.limits {
+            limited[limit.row] = 1.;
+        }
+        let [equalities, inequalities] = &mut self.blocks;
+        for (block, rows, limited) in [
+            (equalities, &problem.at, None),
+            (inequalities, &problem.gt, Some(limited)),
+        ] {
+            if block.eliminated {
+                let mut products = block.products.iter_mut();
+                for_each_product(rows, |_, _, v| {
+                    *products.next().expect("the pattern has all products") = v;
+                });
+            } else {
+                for (&place, (_, r, v)) in zip(&block.places, rows.entries()) {
+                    let scale = limited.as_ref().map_or(1., |limited| limited[r]);
+                    self.constant[place as usize] += scale * v;
+                }
+            }
+        }
     }
 
     /// Factorizes the matrix at a point. With `shifted`, a small multiple of the
@@ -154,17 +216,19 @@ impl KktSystem {
         shifted: bool,
     ) -> bool {
         self.s.clone_from(&point.s);
-        self.z.clone_from(&point.z);
+        self.z_inverse.clear();
+        self.z_inverse.extend(point.z.iter().map(|z| 1. / z));
+        let weight = |(s, z_inverse): (&f64, &f64)| 1. / (s * z_inverse + delta);
         self.limit_weight.clear();
+        self.limit_weight
+            .extend(zip(&self.s, &self.z_inverse).map(weight));
         self.row_weight.fill(0.);
-        for (limit, (s, z)) in zip(&problem.limits, zip(&self.s, &self.z)) {
-            let w = 1. / (s / z + delta);
-            self.limit_weight.push(w);
+        for (limit, w) in zip(&problem.limits, &self.limit_weight) {
             self.row_weight[limit.row] += w;
         }
-        let (d, beta) = (&self.row_weight, problem.beta());
-        for j in 0..problem.n {
-            self.curvature[j] = rho + beta[j] * beta[j] * d[problem.m + j];
+        let (d, d_variables) = self.row_weight.split_at(problem.m);
+        for (curvature, (beta, d)) in zip(&mut self.curvature, zip(&problem.beta, d_variables)) {
+            *curvature = rho + beta * beta * d;
         }
         let [equalities, inequalities] = &mut self.blocks;
         equalities.compliance.fill(delta);
@@ -174,43 +238,60 @@ impl KktSystem {
         self.shift = if shifted { 1e-8 } else { 0. };
 
         let matrix = self.factors.values_mut();
-        matrix.fill(0.);
-        let mut position = self.position.iter();
-        for_each_term(
-            problem,
-            &self.curvature,
-            &self.blocks,
-            self.shift,
-            |_, _, v| {
-                matrix[*position.next().expect("the pattern has all terms")] += v;
-            },
-        );
+        matrix.copy_from_slice(&self.constant);
+        let (variables, multipliers) = self.diagonal.split_at(problem.n);
+        for (&place, curvature) in zip(variables, &self.curvature) {
+            matrix[place as usize] += curvature + self.shift;
+        }
+        for (block, rows) in zip(&self.blocks, [&problem.at, &problem.gt]) {
+            if block.eliminated {
+                let mut terms = zip(&block.places, &block.products);
+                for (r, c) in block.compliance.iter().enumerate() {
+                    let weight = 1. / (c + self.shift);
+                    let length = rows.column(r).len();
+                    for (&place, product) in terms.by_ref().take(length * (length + 1) / 2) {
+                        matrix[place as usize] += weight * product;
+                    }
+                }
+            } else {
+                for (&place, c) in zip(&multipliers[block.range.clone()], &block.compliance) {
+                    let c = if c.is_finite() { c + self.shift } else { 1. };
+                    matrix[place as usize] -= c;
+                }
+            }
+        }
         self.factors.factorize()
     }
 
-    /// Solves for the step. Returns false if it is not finite.
-    pub fn solve(&mut self, problem: &ScaledProblem, r: &Point, step: &mut Point) -> bool {
-        let (n, m, beta) = (problem.n, problem.m, problem.beta());
-        self.row_load.fill(0.);
-        for (k, limit) in problem.limits.iter().enumerate() {
-            let q = r.z[k] - r.s[k] / self.z[k];
-            step.z[k] = q;
-            self.row_load[limit.row] += limit.sign * self.limit_weight[k] * q;
+    /// Solves for the step. Returns false if it is not finite or, with `checked`, if
+    /// it is not accurate.
+    pub fn solve(
+        &mut self,
+        problem: &ScaledProblem,
+        r: &Point,
+        checked: bool,
+        step: &mut Point,
+    ) -> bool {
+        let (n, m, beta) = (problem.n, problem.m, &problem.beta);
+        for (q, (rz, (rs, z_inverse))) in zip(&mut step.z, zip(&r.z, zip(&r.s, &self.z_inverse))) {
+            *q = rz - rs * z_inverse;
         }
+        self.row_load.fill(0.);
+        for (limit, (w, q)) in zip(&problem.limits, zip(&self.limit_weight, &step.z)) {
+            self.row_load[limit.row] += limit.sign * (w * q);
+        }
+        let (load, load_variables) = self.row_load.split_at(m);
         let (x, multipliers) = self.rhs.split_at_mut(n);
-        for j in 0..n {
-            x[j] = r.x[j] + beta[j] * self.row_load[m + j];
+        for (x, (r, (beta, t))) in zip(x, zip(&r.x, zip(beta, load_variables))) {
+            *x = r + beta * t;
         }
         let [y, force] = self.blocks.each_ref().map(|block| block.range.clone());
         multipliers[y.clone()].copy_from_slice(&r.y);
-        for (out, (t, d)) in zip(
-            &mut multipliers[force.clone()],
-            zip(&self.row_load, &self.row_weight),
-        ) {
+        for (out, (t, d)) in zip(&mut multipliers[force.clone()], zip(load, &self.row_weight)) {
             *out = if *d > 0. { t / d } else { 0. };
         }
 
-        if !self.solve_reduced(problem) {
+        if !self.solve_reduced(problem, checked) {
             return false;
         }
         let (x, multipliers) = self.solution.split_at(n);
@@ -219,42 +300,50 @@ impl KktSystem {
         let force = &multipliers[force];
 
         // Divide the force of each row among its limits.
+        let of_rows = problem.limits.partition_point(|limit| limit.row < m);
+        let (limits, limits_variables) = problem.limits.split_at(of_rows);
+        let (w, w_variables) = self.limit_weight.split_at(of_rows);
+        let (dz, dz_variables) = step.z.split_at_mut(of_rows);
         let mut k = 0;
-        for limits in problem.limits.chunk_by(|a, b| a.row == b.row) {
-            let row = limits[0].row;
-            let w = &self.limit_weight[k..k + limits.len()];
-            let dz = &mut step.z[k..k + limits.len()];
-            if let Some(j) = row.checked_sub(m) {
-                for i in 0..limits.len() {
-                    dz[i] = w[i] * (limits[i].sign * (beta[j] * x[j]) - dz[i]);
-                }
-            } else if let [lower, upper] = dz {
+        for limits in limits.chunk_by(|a, b| a.row == b.row) {
+            let force = force[limits[0].row];
+            let (w, dz) = (&w[k..], &mut dz[k..]);
+            if limits.len() == 2 {
                 // In terms of the force, which avoids subtracting nearly equal
                 // numbers.
-                let shared = w[0] * w[1] * (*lower + *upper);
-                *lower = (-w[0] * force[row] - shared) / (w[0] + w[1]);
-                *upper = (w[1] * force[row] - shared) / (w[0] + w[1]);
+                let shared = w[0] * w[1] * (dz[0] + dz[1]);
+                dz[0] = (-w[0] * force - shared) / (w[0] + w[1]);
+                dz[1] = (w[1] * force - shared) / (w[0] + w[1]);
             } else {
-                dz[0] = limits[0].sign * force[row];
+                dz[0] = limits[0].sign * force;
             }
             k += limits.len();
         }
-        for k in 0..self.s.len() {
-            step.s[k] = (r.s[k] - self.s[k] * step.z[k]) / self.z[k];
+        for (&Limit { row, sign }, (w, dz)) in zip(limits_variables, zip(w_variables, dz_variables))
+        {
+            let j = row - m;
+            *dz = w * (sign * (beta[j] * x[j]) - *dz);
         }
-        // A sum is finite only if all its terms are.
-        let blocks = [&step.x, &step.y, &step.z, &step.s];
-        blocks.into_iter().flatten().sum::<f64>().is_finite()
+        let pairs = zip(zip(&r.s, &self.s), zip(&step.z, &self.z_inverse));
+        for (ds, ((r, s), (dz, z_inverse))) in zip(&mut step.s, pairs) {
+            *ds = (r - s * dz) * z_inverse;
+        }
+        [&step.x, &step.y, &step.z, &step.s]
+            .into_iter()
+            .all(|v| all_finite(v))
     }
 
     /// Solves the reduced system for `rhs`. Iterative refinement repeats the
     /// solve for the remaining error while that error falls quickly.
-    fn solve_reduced(&mut self, problem: &ScaledProblem) -> bool {
-        let accurate = if self.shift == 0. { 1e-8 } else { 1e-12 };
-        let target = accurate * (1. + norm(&self.rhs));
+    fn solve_reduced(&mut self, problem: &ScaledProblem, checked: bool) -> bool {
         self.error.copy_from_slice(&self.rhs);
         self.apply_inverse(problem);
         swap(&mut self.solution, &mut self.correction);
+        if self.shift == 0. && !checked {
+            return true;
+        }
+        let accurate = if self.shift == 0. { 1e-8 } else { 1e-12 };
+        let target = accurate * (1. + largest(&self.rhs));
         let mut error = self.remaining_error(problem);
         for _ in 0..10 {
             if error <= target || !error.is_finite() {
@@ -296,7 +385,8 @@ impl KktSystem {
             }
             rows.add_mul(1., r, x);
         }
-        self.factors.solve(&mut self.correction[..self.size]);
+        self.factors
+            .solve(&mut self.correction[..self.diagonal.len()]);
         for (block, rows) in eliminated() {
             // ν = C⁻¹ (B Δx - r)
             let (x, multipliers) = self.correction.split_at_mut(n);
@@ -315,66 +405,39 @@ impl KktSystem {
     fn remaining_error(&mut self, problem: &ScaledProblem) -> f64 {
         let n = problem.n;
         let (x, multipliers) = self.solution.split_at(n);
-        let (error_x, error) = self.error.split_at_mut(n);
-        let (rhs_x, rhs) = self.rhs.split_at(n);
-        error_x.copy_from_slice(rhs_x);
-        problem.hessian.add_symmetric_mul(-1., x, error_x);
-        for (e, (d, x)) in zip(&mut *error_x, zip(&self.curvature, x)) {
-            *e -= d * x;
+        let (product_x, product) = self.error.split_at_mut(n);
+        for (out, (d, x)) in zip(&mut *product_x, zip(&self.curvature, x)) {
+            *out = d * x;
         }
+        problem.hessian.add_symmetric_mul(1., x, product_x);
         for (block, rows) in zip(&self.blocks, [&problem.at, &problem.gt]) {
-            let (range, c) = (&block.range, &block.compliance);
-            let (force, rhs) = (&multipliers[range.clone()], &rhs[range.clone()]);
-            let error = &mut error[range.clone()];
-            rows.add_mul(-1., force, error_x);
-            for i in 0..c.len() {
-                error[i] = rhs[i] + c[i] * force[i];
-            }
-            rows.add_transpose_mul(-1., x, error);
-            // A row without limits is not part of the system.
-            for (error, _) in zip(error, c).filter(|(_, c)| c.is_infinite()) {
-                *error = 0.;
+            let force = &multipliers[block.range.clone()];
+            let product = &mut product[block.range.clone()];
+            rows.mul_both(force, product_x, x, product);
+            for (product, (c, force)) in zip(product, zip(&block.compliance, force)) {
+                // A row without limits is not part of the system. Its right-hand
+                // side is zero.
+                *product = if c.is_finite() {
+                    *product - c * force
+                } else {
+                    0.
+                };
             }
         }
-        norm(&self.error)
+        for (error, rhs) in zip(&mut self.error, &self.rhs) {
+            *error = rhs - *error;
+        }
+        largest(&self.error)
     }
 }
 
-/// Calls `add(i, j, v)` for every term `v` of the factorized matrix, whose element
-/// `(i, j)` of the upper triangle is the sum of its terms. The places and their
-/// order depend on the pattern alone.
-fn for_each_term(
-    problem: &ScaledProblem,
-    curvature: &[f64],
-    blocks: &[Block; 2],
-    shift: f64,
-    mut add: impl FnMut(usize, usize, f64),
-) {
-    for (j, d) in curvature.iter().enumerate() {
-        for (i, v) in problem.hessian.column(j) {
-            add(i, j, v);
-        }
-        add(j, j, d + shift);
-    }
-    for (block, rows) in zip(blocks, [&problem.at, &problem.gt]) {
-        for (r, c) in block.compliance.iter().map(|c| c + shift).enumerate() {
-            if block.eliminated {
-                for (j, vj) in rows.column(r) {
-                    for (i, vi) in rows.column(r).take_while(|&(i, _)| i <= j) {
-                        add(i, j, 1. / c * vi * vj);
-                    }
-                }
-            } else {
-                // Without limits, the row becomes `-ν = 0`.
-                let (scale, c) = if c.is_finite() { (1., c) } else { (0., 1.) };
-                let k = problem.n + block.range.start + r;
-                rows.column(r).for_each(|(j, v)| add(j, k, scale * v));
-                add(k, k, -c);
+/// Calls `add(i, j, v)` for every product `v = B_ri B_rj` with `i ≤ j`, row by row.
+fn for_each_product(rows: &CscMatrix, mut add: impl FnMut(usize, usize, f64)) {
+    for r in 0..rows.ncols() {
+        for (j, vj) in rows.column(r) {
+            for (i, vi) in rows.column(r).take_while(|&(i, _)| i <= j) {
+                add(i, j, vi * vj);
             }
         }
     }
-}
-
-fn norm(v: &[f64]) -> f64 {
-    largest(v.iter().copied())
 }

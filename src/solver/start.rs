@@ -19,7 +19,7 @@
 
 use super::Solver;
 use crate::scaled::Point;
-use crate::sparse::largest;
+use crate::vector::largest;
 use std::iter::zip;
 
 /// Smallest product `s z` at the start.
@@ -46,7 +46,7 @@ impl Solver {
             problem.evaluate_x(&solver.point.x, rhs);
             rhs.z.copy_from_slice(&problem.h);
             rhs.s.fill(0.);
-            solver.kkt.solve(problem, rhs, &mut solver.step)
+            solver.kkt.solve(problem, rhs, true, &mut solver.step)
         });
         if !solved {
             return false;
@@ -72,7 +72,7 @@ impl Solver {
         self.map_pairs(0.);
         self.evaluate();
         let Point { x, y, z, .. } = &self.residual;
-        let error = largest([x, y, z].into_iter().flatten().copied());
+        let error = largest(&[x, y, z].map(|r| largest(r)));
         self.map_pairs((WARM_PRODUCT * error).max(SMALLEST_PRODUCT));
     }
 
@@ -91,7 +91,7 @@ impl Solver {
             problem.evaluate_x(x, rhs);
             rhs.z.fill(0.);
             rhs.s.fill(0.);
-            solver.kkt.solve(problem, rhs, &mut solver.step)
+            solver.kkt.solve(problem, rhs, true, &mut solver.step)
         });
         if !solved {
             // The variables alone still help.
@@ -107,7 +107,9 @@ impl Solver {
     /// `s = h - H x`, which may be negative.
     fn set_slacks(&mut self) {
         let (problem, Point { x, s, .. }) = (&self.problem, &mut self.point);
-        for (s, (h, value)) in zip(s, zip(&problem.h, problem.limit_values(x))) {
+        let rows = &mut self.rows[0];
+        problem.set_row_values(x, rows);
+        for (s, (h, value)) in zip(s, zip(&problem.h, problem.limit_values(rows))) {
             *s = h - value;
         }
     }

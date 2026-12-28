@@ -27,8 +27,8 @@ where $P$ is positive semidefinite. $P = 0$ gives a linear program.
 ## Features
 
 - **Pure Rust.** There are no bindings to C or C++, and the crate contains no
-  `unsafe` code. [`faer`](https://crates.io/crates/faer) factorizes the sparse
-  matrices.
+  `unsafe` code. [`faer`](https://crates.io/crates/faer) orders the sparse
+  matrices and factorizes those with much fill.
 - **High accuracy.** The default settings ask for errors near $10^{-8}$.
 - **Robust.** Constraints may be linearly dependent, and all 138 problems of the
   Maros–Mészáros test set are solved with the default settings.
@@ -163,20 +163,20 @@ The comparison uses the [C++ solver](https://github.com/PREDICT-EPFL/piqp), vers
 
 | Test set | Problems | Solved | Solved by C++ | Time relative to C++ |
 | --- | ---: | ---: | ---: | ---: |
-| Maros–Mészáros (quadratic) | 138 | **138** | **138** | 1.22 |
-| Netlib (linear) | 94 | **90** | 86 | 1.45 |
+| Maros–Mészáros (quadratic) | 138 | **138** | **138** | 0.83 |
+| Netlib (linear) | 94 | **88** | 86 | 0.88 |
 
-The last column is the geometric mean over the problems that both solve. A
-typical small problem takes slightly longer than in C++. Large problems with
-much fill in the factorization are often faster:
+The last column is the geometric mean over the problems that both solve. Problems
+that take the C++ solver less than 10 ms take about as long here. Large problems
+with much fill in the factorization are often much faster:
 
 | Problem | piqp-rs | C++ |
 | --- | ---: | ---: |
-| CVXQP3_L | **2.8 s** | 44.6 s |
-| CVXQP1_L | **2.7 s** | 32.8 s |
-| CONT-300 | **6.7 s** | 23.0 s |
-| CONT-200 | **3.4 s** | 7.9 s |
-| BOYD2 | 20.3 s | **5.8 s** |
+| CVXQP3_L | **2.6 s** | 34.3 s |
+| CVXQP1_L | **1.9 s** | 26.5 s |
+| CONT-300 | **5.7 s** | 19.2 s |
+| CONT-200 | **2.1 s** | 6.3 s |
+| BOYD2 | **3.2 s** | 3.7 s |
 
 <details>
 <summary>Details</summary>
@@ -184,13 +184,14 @@ much fill in the factorization are often faster:
 - All 138 quadratic objectives agree with the C++ solver to a relative $10^{-6}$. On
   the linear programs 80bau3b, finnis, pilot and stair the two differ, and
   piqp-rs agrees with the HiGHS solver.
-- The linear programs greenbea, pilot-ja, pilot-we and pilot87 reach the iteration
-  limit.
-- Rounding errors decide the number of iterations of a few hard problems. BOYD2
-  took between 142 and 225 when only the order of a sum changed.
-- Of the 29 infeasible Netlib problems, 26 are recognized as infeasible and one,
-  cplex1, as unbounded. The problems cplex2 and gran reach the iteration limit. The
-  C++ solver gives the same answers.
+- The linear programs bnl2, greenbea, perold, pilot-ja, pilot-we and pilot87 reach
+  the iteration limit.
+- Rounding errors decide the number of iterations of a few hard problems, and
+  whether they are solved at all. When `tau` changes by up to 0.0015, 88 or 89
+  linear programs are solved, but not always the same ones.
+- Of the 29 infeasible Netlib problems, 26 are recognized as infeasible and two,
+  cplex1 and gran, as unbounded. The problem cplex2 reaches the iteration limit. The
+  C++ solver gives the same answers, except that gran reaches the limit.
 - Times were measured once and depend on the machine.
   [CONTRIBUTING.md](CONTRIBUTING.md#benchmarks) shows how to repeat them.
 

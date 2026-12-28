@@ -21,6 +21,7 @@ mod start;
 use crate::kkt::KktSystem;
 use crate::scaled::{Point, Quality, ScaledProblem, Violation};
 use crate::solution::check_guess;
+use crate::vector::{dot, longest_step};
 use crate::{Error, Info, Problem, Settings, Solution, Status};
 use std::iter::zip;
 use std::mem::replace;
@@ -67,6 +68,8 @@ pub struct Solver {
     /// The Newton equations and their solution. Work space between the steps.
     rhs: Point,
     step: Point,
+    /// Values for each row of `G` and each variable. Work space.
+    rows: [Vec<f64>; 2],
     state: State,
 }
 
@@ -81,6 +84,8 @@ struct State {
     weights: [f64; 2],
     /// Smallest `ρ` and `δ` at present.
     floor: f64,
+    /// Whether each center is at the iterate.
+    centered: [bool; 2],
     /// Steps in which each center stayed.
     stalled: [usize; 2],
     /// Whether linear solves are refined.
@@ -94,6 +99,7 @@ impl State {
             iterations,
             weights: [settings.rho_init, settings.delta_init],
             floor: settings.reg_min,
+            centered: [false; 2],
             stalled: [0; 2],
             refine: settings.always_refine,
             quality: Quality::default(),
@@ -174,6 +180,7 @@ impl Solver {
             residual: point(),
             rhs: point(),
             step: point(),
+            rows: [(); 2].map(|_| vec![0.; scaled.m + scaled.n]),
             state: State::new(&settings, 0),
             problem: scaled,
         })
@@ -185,6 +192,7 @@ impl Solver {
     /// remains.
     pub fn update(&mut self, problem: &Problem) -> Result<(), Error> {
         self.problem.update(problem, &self.settings)?;
+        self.kkt.update(&self.problem);
         for point in [
             &mut self.point,
             &mut self.center,
@@ -342,12 +350,14 @@ impl Solver {
             let near = near.map(|near| near || step < 5);
             self.state.weaken(progress, near, mu);
             self.recenter(progress);
-            // A solved subproblem calls for a new center even if the errors stall. The
-            // steps between centers then tend to a proof of infeasibility.
-            self.set_proximal_residual();
-            let dual = self.problem.dual_norm(&self.rhs.x);
-            let primal = self.problem.primal_norm(&self.rhs.y, &self.rhs.z);
-            self.recenter([dual < 0.1 * now.dual.size, primal < 0.1 * now.primal.size]);
+            if progress != [true; 2] {
+                // A solved subproblem calls for a new center even if the errors stall.
+                // The steps between centers then tend to a proof of infeasibility.
+                self.set_proximal_residual();
+                let dual = self.problem.dual_norm(&self.rhs.x);
+                let primal = self.problem.primal_norm(&self.rhs.y, &self.rhs.z);
+                self.recenter([dual < 0.1 * now.dual.size, primal < 0.1 * now.primal.size]);
+            }
         }
         Status::MaxIterations
     }
@@ -358,17 +368,21 @@ impl Solver {
     /// Iterates also move far while they converge, so the error that such a problem
     /// cannot reduce must have stalled.
     fn prove_unsolvable(&mut self, [dual_fell, primal_fell]: [bool; 2]) -> Option<Status> {
+        if dual_fell && primal_fell {
+            return None;
+        }
         let settings = &self.settings;
         let tolerance = [settings.eps_primal_infeasible, settings.eps_dual_infeasible];
         let (problem, point) = (&self.problem, &mut self.point);
-        let (direction, proof) = (&mut self.step, &mut self.rhs);
+        let (direction, proof, rows) = (&mut self.step, &mut self.rhs, &mut self.rows[0]);
         direction.set_difference(point, &self.center);
-        if !primal_fell && problem.proves_infeasible(direction, &point.x, tolerance[0], proof) {
+        if !primal_fell && problem.proves_infeasible(direction, &point.x, tolerance[0], proof, rows)
+        {
             point.y.copy_from_slice(&proof.y);
             point.z.copy_from_slice(&proof.z);
             return Some(Status::PrimalInfeasible);
         }
-        if !dual_fell && problem.proves_unbounded(&direction.x, tolerance[1], proof) {
+        if !dual_fell && problem.proves_unbounded(&direction.x, tolerance[1], proof, rows) {
             point.x.copy_from_slice(&proof.x);
             return Some(Status::DualInfeasible);
         }
@@ -381,7 +395,8 @@ impl Solver {
         let now = &self.state.quality;
         let allowed = self.settings.allowed_gap(now);
         // Without active limits, the sum is zero.
-        now.products > 0. && now.products < STUCK * allowed && now.gap.size > 0.5 * last.gap.size
+        let products = self.problem.products(&self.point);
+        products > 0. && products < STUCK * allowed && now.gap.size > 0.5 * last.gap.size
     }
 
     /// Factorizes at the current point and runs `solve`. If either fails, starts
@@ -416,38 +431,44 @@ impl Solver {
             step,
             ..
         } = self;
-        for k in 0..s.len() {
-            rhs.s[k] = -s[k] * z[k];
+        for (r, (s, z)) in zip(&mut rhs.s, zip(&*s, &*z)) {
+            *r = -s * z;
         }
-        if !kkt.solve(problem, rhs, step) {
+        // An inaccurate first step does not matter, because only the second is taken.
+        let last = s.is_empty();
+        if !kkt.solve(problem, rhs, last, step) {
             return false;
         }
-        if s.is_empty() {
+        if last {
             return true;
         }
         let (ds, dz, tau) = (&step.s, &step.z, self.settings.tau);
         let (a, b) = (longest_step(s, ds, tau), longest_step(z, dz, tau));
-        let products = (0..s.len()).map(|k| (s[k] + a * ds[k]) * (z[k] + b * dz[k]));
-        let mean = products.sum::<f64>() / s.len() as f64;
-        let sigma = (mean / mu).clamp(0., 1.).powi(3);
-        for k in 0..s.len() {
-            rhs.s[k] += sigma * mu - ds[k] * dz[k];
+        // The mean of `(s + a Δs) (z + b Δz)`
+        let products = mu * s.len() as f64 + a * dot(ds, z) + b * dot(s, dz) + a * b * dot(ds, dz);
+        let sigma = (products / s.len() as f64 / mu).clamp(0., 1.).powi(3);
+        for (r, (ds, dz)) in zip(&mut rhs.s, zip(ds, dz)) {
+            *r += sigma * mu - ds * dz;
         }
-        kkt.solve(problem, rhs, step)
+        kkt.solve(problem, rhs, true, step)
     }
 
     /// `rhs = residual` plus the forces `-ρ (x - ξ)`, `δ (y - λ)` and `δ (z - ν)`.
     fn set_proximal_residual(&mut self) {
-        let [rho, delta] = self.state.weights;
+        let ([rho, delta], [x, multipliers]) = (self.state.weights, self.state.centered);
         let (out, r, v, center) = (&mut self.rhs, &self.residual, &self.point, &self.center);
         let blocks = [
-            (&mut out.x, &r.x, -rho, &v.x, &center.x),
-            (&mut out.y, &r.y, delta, &v.y, &center.y),
-            (&mut out.z, &r.z, delta, &v.z, &center.z),
+            (&mut out.x, &r.x, -rho, &v.x, &center.x, x),
+            (&mut out.y, &r.y, delta, &v.y, &center.y, multipliers),
+            (&mut out.z, &r.z, delta, &v.z, &center.z, multipliers),
         ];
-        for (out, r, weight, v, center) in blocks {
-            for i in 0..out.len() {
-                out[i] = r[i] + weight * (v[i] - center[i]);
+        for (out, r, weight, v, center, centered) in blocks {
+            if centered {
+                out.copy_from_slice(r);
+                continue;
+            }
+            for (out, (r, (v, center))) in zip(out, zip(r, zip(v, center))) {
+                *out = r + weight * (v - center);
             }
         }
     }
@@ -457,6 +478,7 @@ impl Solver {
         let (point, step, tau) = (&mut self.point, &self.step, self.settings.tau);
         let primal = longest_step(&point.s, &step.s, tau);
         let dual = longest_step(&point.z, &step.z, tau);
+        self.state.centered = [false; 2];
         let blocks = [
             (&mut point.x, &step.x, primal),
             (&mut point.s, &step.s, primal),
@@ -473,38 +495,34 @@ impl Solver {
     /// Updates the residual and the quality of the current point.
     fn evaluate(&mut self) {
         let (point, residual) = (&self.point, &mut self.residual);
-        self.state.quality = self.problem.evaluate(point, residual, &mut self.step.x);
+        let (forces, rows) = (&mut self.step.x, &mut self.rows);
+        self.state.quality = self.problem.evaluate(point, residual, forces, rows);
     }
 
     /// Moves the center of the variables or of the multipliers to the iterate.
-    fn recenter(&mut self, [variables, multipliers]: [bool; 2]) {
+    fn recenter(&mut self, which: [bool; 2]) {
         let (point, center) = (&self.point, &mut self.center);
-        if variables {
+        if which[0] {
             center.x.copy_from_slice(&point.x);
         }
-        if multipliers {
+        if which[1] {
             center.y.copy_from_slice(&point.y);
             center.z.copy_from_slice(&point.z);
+        }
+        for (centered, moved) in zip(&mut self.state.centered, which) {
+            *centered |= moved;
         }
     }
 
     /// Whether `ρ |x - ξ|` and `δ |(y - λ, z - ν)|` are small.
     fn near_center(&mut self) -> [bool; 2] {
+        if self.state.centered == [true; 2] {
+            return [true; 2];
+        }
         let ([rho, delta], way) = (self.state.weights, &mut self.rhs);
         way.set_difference(&self.point, &self.center);
         let x = self.problem.x_norm(&way.x);
         let y = self.problem.multiplier_norm(&way.y, &way.z);
         [rho * x < FAR_FROM_CENTER, delta * y < FAR_FROM_CENTER]
     }
-}
-
-/// The longest step in `[0, 1]` that keeps the share `1 - tau` of every value.
-fn longest_step(values: &[f64], step: &[f64], tau: f64) -> f64 {
-    zip(values, step).fold(1., |length, (v, dv)| {
-        if *dv < 0. {
-            length.min(-tau * v / dv)
-        } else {
-            length
-        }
-    })
 }

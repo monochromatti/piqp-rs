@@ -30,7 +30,10 @@ The public API is re-exported from `lib.rs`. The implementation is under `src`:
 | `solver` | The iterations. |
 | `solver::start` | The starting point, cold or from a guess. |
 | `kkt` | The linear system of a step and its reduction to a sparse matrix. |
-| `ldlt` | Sparse factorization by `faer`. |
+| `ldlt` | Sparse factorization, by `faer` where there is much fill. |
+| `ldlt::order` | The elimination order. |
+| `ldlt::sparse` | Factorization where there is little fill. |
+| `vector` | Products, norms and step lengths of vectors. |
 
 Each module states its equations in the header. A change to an equation changes
 that text too. The names `ρ`, `δ`, `ξ`, `λ`, `ν`, `s` and `z` are those of the
@@ -62,6 +65,10 @@ nix develop -c uv run scripts/benchmark.py ../piqp/tests/data/maros_meszaros
 nix develop -c uv run scripts/benchmark.py --time-limit 30 ../piqp/tests/data/netlib/data
 nix develop -c uv run scripts/benchmark.py --time-limit 30 ../piqp/tests/data/netlib/infeas
 ```
+
+Rounding errors alone decide whether some of the linear programs are solved. Before
+you judge a change by them, compare several runs with slightly different steps, such
+as `--set tau=0.9895` and `--set tau=0.9905`.
 
 `--set KEY=VALUE` changes a setting of this crate. The keys are listed in
 `examples/benchmark.rs`. The script installs the C++ solver as a Python package

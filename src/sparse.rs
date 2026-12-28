@@ -86,9 +86,10 @@ impl CscMatrix {
         ncols: usize,
         places: Vec<(usize, usize)>,
     ) -> (Self, Vec<usize>) {
-        let mut order: Vec<usize> = (0..places.len()).collect();
-        order.sort_unstable_by_key(|&k| (places[k].1, places[k].0));
+        let by_row = sorted_by_key(0..places.len(), nrows, |k| places[k].0);
+        let order = sorted_by_key(by_row.into_iter(), ncols, |k| places[k].1);
         let mut out = Self::zeros(nrows, ncols);
+        out.row_idx.reserve(places.len());
         let mut position = vec![0; places.len()];
         let mut last = None;
         for k in order {
@@ -103,6 +104,41 @@ impl CscMatrix {
             out.col_ptr[j + 1] += out.col_ptr[j];
         }
         out.values = vec![0.; out.row_idx.len()];
+        (out, position)
+    }
+
+    /// The entries on and above the diagonal.
+    pub(crate) fn upper_triangle(&self) -> Self {
+        let mut out = Self::zeros(self.nrows, self.ncols);
+        for j in 0..self.ncols {
+            for (i, v) in self.column(j).take_while(|&(i, _)| i <= j) {
+                out.row_idx.push(i);
+                out.values.push(v);
+            }
+            out.col_ptr[j + 1] = out.nnz();
+        }
+        out
+    }
+
+    /// The transposed pattern with zero values, and the position in it of each entry.
+    pub(crate) fn transposed_pattern(&self) -> (Self, Vec<usize>) {
+        let mut out = Self::zeros(self.ncols, self.nrows);
+        for &i in &self.row_idx {
+            out.col_ptr[i + 1] += 1;
+        }
+        for i in 0..self.nrows {
+            out.col_ptr[i + 1] += out.col_ptr[i];
+        }
+        out.row_idx = vec![0; self.nnz()];
+        out.values = vec![0.; self.nnz()];
+        let mut next = out.col_ptr.clone();
+        let position = self.entries().map(|(i, j, _)| {
+            let k = next[i];
+            next[i] += 1;
+            out.row_idx[k] = j;
+            k
+        });
+        let position = position.collect();
         (out, position)
     }
 
@@ -173,7 +209,7 @@ impl CscMatrix {
         self.col_ptr[j]..self.col_ptr[j + 1]
     }
     /// The rows and values of one column.
-    pub(crate) fn column(&self, j: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
+    pub(crate) fn column(&self, j: usize) -> impl ExactSizeIterator<Item = (usize, f64)> + '_ {
         let (rows, values) = (&self.row_idx[self.range(j)], &self.values[self.range(j)]);
         zip(rows, values).map(|(&i, &v)| (i, v))
     }
@@ -203,42 +239,88 @@ impl CscMatrix {
     /// `out += scale * S * x` for the symmetric matrix `S` whose upper
     /// triangle is `self`.
     pub(crate) fn add_symmetric_mul(&self, scale: f64, x: &[f64], out: &mut [f64]) {
-        for j in 0..self.ncols {
+        for (j, w) in self.col_ptr.windows(2).enumerate() {
             let xj = scale * x[j];
+            let (mut rows, mut values) = (&self.row_idx[w[0]..w[1]], &self.values[w[0]..w[1]]);
+            // The diagonal comes last. It counts once.
+            if let (Some((&i, above)), Some((v, values_above))) =
+                (rows.split_last(), values.split_last())
+                && i == j
+            {
+                out[j] += v * xj;
+                (rows, values) = (above, values_above);
+            }
             let mut sum = 0.;
-            for (i, v) in self.column(j) {
+            for (&i, &v) in zip(rows, values) {
                 out[i] += v * xj;
-                if i != j {
-                    sum += v * x[i];
-                }
+                sum += v * x[i];
             }
             out[j] += scale * sum;
         }
     }
 
-    /// Multiplies row `i` by `rows[i]` and column `j` by `cols[j]`.
-    pub(crate) fn scale(&mut self, rows: &[f64], cols: &[f64]) {
+    /// `out += self * x` and `out_t = selfᵀ * x_t` in one pass.
+    pub(crate) fn mul_both(&self, x: &[f64], out: &mut [f64], x_t: &[f64], out_t: &mut [f64]) {
+        for (w, (&xj, out_t)) in zip(self.col_ptr.windows(2), zip(x, out_t)) {
+            let mut sum = 0.;
+            for (&i, &v) in zip(&self.row_idx[w[0]..w[1]], &self.values[w[0]..w[1]]) {
+                sum += v * x_t[i];
+                out[i] += v * xj;
+            }
+            *out_t = sum;
+        }
+    }
+
+    /// Multiplies row `i` by `rows[i]` and column `j` by `factor * cols[j]`.
+    pub(crate) fn scale(&mut self, factor: f64, rows: &[f64], cols: &[f64]) {
         for (j, &cj) in cols.iter().enumerate() {
             for k in self.range(j) {
-                self.values[k] *= rows[self.row_idx[k]] * cj;
+                self.values[k] *= rows[self.row_idx[k]] * cj * factor;
+            }
+        }
+    }
+
+    /// The largest entries of each row and column after [`scale`](Self::scale) with these
+    /// factors. Row norms only grow from their present value.
+    pub(crate) fn raise_norms(
+        &self,
+        rows: &[f64],
+        cols: &[f64],
+        row_norms: &mut [f64],
+        col_norms: &mut [f64],
+    ) {
+        for (j, (cj, norm)) in zip(cols, col_norms).enumerate() {
+            *norm = 0.;
+            for (i, v) in self.column(j) {
+                let size = (v * rows[i] * cj).abs();
+                row_norms[i] = row_norms[i].max(size);
+                *norm = norm.max(size);
             }
         }
     }
 }
 
-pub(crate) fn dot(a: &[f64], b: &[f64]) -> f64 {
-    zip(a, b).map(|(a, b)| a * b).sum()
-}
-
-/// The largest absolute value. NaN if a value is NaN.
-pub(crate) fn largest(values: impl IntoIterator<Item = f64>) -> f64 {
-    values.into_iter().fold(0., |max: f64, v| {
-        if max.is_nan() || v.abs() <= max {
-            max
-        } else {
-            v.abs()
-        }
-    })
+/// Sorts items by a key below `keys` in linear time. Equal keys keep their order.
+pub(crate) fn sorted_by_key(
+    items: impl ExactSizeIterator<Item = usize> + Clone,
+    keys: usize,
+    key: impl Fn(usize) -> usize,
+) -> Vec<usize> {
+    // Where the next item of each key goes.
+    let mut next = vec![0; keys + 1];
+    for item in items.clone() {
+        next[key(item) + 1] += 1;
+    }
+    for k in 0..keys {
+        next[k + 1] += next[k];
+    }
+    let mut sorted = vec![0; items.len()];
+    for item in items {
+        let next = &mut next[key(item)];
+        sorted[*next] = item;
+        *next += 1;
+    }
+    sorted
 }
 
 #[cfg(test)]

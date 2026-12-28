@@ -1,7 +1,7 @@
 //! The conditions of a solution, and the proofs that there is none.
 
 use super::{Point, ScaledProblem};
-use crate::sparse::{dot, largest};
+use crate::vector::{dot, largest};
 use std::iter::zip;
 
 /// How much an equation is violated.
@@ -23,10 +23,6 @@ pub(crate) struct Quality {
     pub primal: Violation,
     /// Of `xᵀ P x + cᵀ x + bᵀ y + hᵀ z = 0`, the difference of the objectives.
     pub gap: Violation,
-    /// `sᵀ z`, which equals the gap when the other violations are zero. Leaves out
-    /// multipliers below `EPSILON`: they are rounding errors, which a limit far away
-    /// would magnify.
-    pub products: f64,
     /// [`Point::mean_product`], in scaled units.
     pub mu: f64,
 }
@@ -45,33 +41,47 @@ impl ScaledProblem {
     }
 
     /// Sets `r = (-gradient, b - A x, h - H x - s)`. Overwrites `forces`, which is as
-    /// long as `x`.
-    pub fn evaluate(&self, v: &Point, r: &mut Point, forces: &mut [f64]) -> Quality {
-        let max = |terms: &[f64]| largest(terms.iter().copied());
-
+    /// long as `x`, and `rows`, which have one entry for each row.
+    pub fn evaluate(
+        &self,
+        v: &Point,
+        r: &mut Point,
+        forces: &mut [f64],
+        rows: &mut [Vec<f64>; 2],
+    ) -> Quality {
         r.x.fill(0.);
         self.hessian.add_symmetric_mul(1., &v.x, &mut r.x);
         let curvature = dot(&v.x, &r.x);
-        forces.fill(0.);
-        self.at.add_mul(1., &v.y, forces);
-        self.add_limit_forces(&v.z, forces);
-        let dual_terms = [&r.x[..], &self.c, forces].map(|v| self.dual_norm(v));
-        for j in 0..self.n {
-            r.x[j] = -(r.x[j] + self.c[j] + forces[j]);
+
+        // Both products with a matrix take one pass over its entries.
+        let [net, values] = rows;
+        self.set_row_forces(&v.z, net);
+        let (net, net_variables) = net.split_at(self.m);
+        let (g_x, values_variables) = values.split_at_mut(self.m);
+        for (out, (beta, net)) in zip(&mut *forces, zip(&self.beta, net_variables)) {
+            *out = beta * net;
+        }
+        self.at.mul_both(&v.y, forces, &v.x, &mut r.y);
+        self.gt.mul_both(net, forces, &v.x, g_x);
+        self.set_variable_values(&v.x, values_variables);
+        for (r, value) in zip(&mut r.z, self.limit_values(values)) {
+            *r = value;
         }
 
-        r.y.fill(0.);
-        self.at.add_transpose_mul(-1., &v.x, &mut r.y);
-        for (r, value) in zip(&mut r.z, self.limit_values(&v.x)) {
-            *r = -value;
+        let dual_terms = [self.dual_norm(&r.x), self.size_c, self.dual_norm(forces)];
+        let primal_terms = [
+            self.primal_norm(&r.y, &r.z),
+            self.size_bh,
+            self.primal_norm(&[], &v.s),
+        ];
+        for (r, (c, force)) in zip(&mut r.x, zip(&self.c, &*forces)) {
+            *r = -(*r + c + force);
         }
-        let primal_terms = [(&r.y, &r.z), (&self.b, &self.h), (&vec![], &v.s)];
-        let primal_terms = primal_terms.map(|(y, z)| self.primal_norm(y, z));
-        for i in 0..self.p {
-            r.y[i] += self.b[i];
+        for (r, b) in zip(&mut r.y, &self.b) {
+            *r = b - *r;
         }
-        for k in 0..self.h.len() {
-            r.z[k] += self.h[k] - v.s[k];
+        for (r, (h, s)) in zip(&mut r.z, zip(&self.h, &v.s)) {
+            *r = h - *r - s;
         }
 
         let linear = dot(&self.c, &v.x);
@@ -79,26 +89,31 @@ impl ScaledProblem {
         let terms = [curvature, linear, forces[0], forces[1]].map(|v| v / self.gamma);
         let primal_objective = terms[0] / 2. + terms[1];
         let dual_objective = -(terms[0] / 2. + terms[2] + terms[3]);
-        let pairs = zip(&v.s, &v.z).filter(|(_, z)| **z >= f64::EPSILON);
-        let products: f64 = pairs.map(|(s, z)| s * z).sum();
         Quality {
             primal_objective,
             dual_objective,
             dual: Violation {
                 size: self.dual_norm(&r.x),
-                terms: max(&dual_terms),
+                terms: largest(&dual_terms),
             },
             primal: Violation {
                 size: self.primal_norm(&r.y, &r.z),
-                terms: max(&primal_terms),
+                terms: largest(&primal_terms),
             },
             gap: Violation {
                 size: (primal_objective - dual_objective).abs(),
-                terms: max(&terms),
+                terms: largest(&terms),
             },
-            products: products / self.gamma,
             mu: v.mean_product(),
         }
+    }
+
+    /// `sᵀ z` in the units of the caller, which equals the gap when the other
+    /// violations are zero. Leaves out multipliers below `EPSILON`: they are rounding
+    /// errors, which a limit far away would magnify.
+    pub fn products(&self, v: &Point) -> f64 {
+        let pairs = zip(&v.s, &v.z).filter(|(_, z)| **z >= f64::EPSILON);
+        pairs.map(|(s, z)| s * z).sum::<f64>() / self.gamma
     }
 
     /// Whether the multipliers `(y, z)` of a direction prove by Farkas' lemma that no
@@ -110,26 +125,32 @@ impl ScaledProblem {
     /// `r_j` by a larger multiplier. If the left side is still negative, no point
     /// that is close enough to zero satisfies the constraints. That region must
     /// contain the given `x` by a wide margin, or a small `r` proves nothing.
+    /// Overwrites `rows`, which has one entry for each row.
     pub fn proves_infeasible(
         &self,
         direction: &Point,
         x: &[f64],
         tolerance: f64,
         proof: &mut Point,
+        rows: &mut [f64],
     ) -> bool {
         let Point { x: r, y, z, .. } = proof;
         y.copy_from_slice(&direction.y);
         for (z, dz) in zip(&mut *z, &direction.z) {
             *z = dz.max(0.);
         }
-        r.fill(0.);
+        self.set_row_forces(z, rows);
+        let (net, net_variables) = rows.split_at(self.m);
+        for (r, (beta, net)) in zip(&mut *r, zip(&self.beta, net_variables)) {
+            *r = beta * net;
+        }
         self.at.add_mul(1., y, r);
-        self.add_limit_forces(z, r);
+        self.gt.add_mul(1., net, r);
         for (z, limit) in zip(&mut *z, &self.limits) {
             if let Some(j) = limit.row.checked_sub(self.m)
                 && limit.sign * r[j] < 0.
             {
-                *z -= limit.sign * r[j] / self.beta()[j];
+                *z -= limit.sign * r[j] / self.beta[j];
                 r[j] = 0.;
             }
         }
@@ -150,8 +171,15 @@ impl ScaledProblem {
     }
 
     /// Whether `x` is a direction of endless descent: `cᵀ x < 0`, `P x = 0`, `A x = 0`
-    /// and `H x ≤ 0`. If so, `proof` holds it, with a largest entry of one.
-    pub fn proves_unbounded(&self, x: &[f64], tolerance: f64, proof: &mut Point) -> bool {
+    /// and `H x ≤ 0`. If so, `proof` holds it, with a largest entry of one. Overwrites
+    /// `rows`, which has one entry for each row.
+    pub fn proves_unbounded(
+        &self,
+        x: &[f64],
+        tolerance: f64,
+        proof: &mut Point,
+        rows: &mut [f64],
+    ) -> bool {
         let size = self.x_norm(x);
         let error = tolerance * size;
         if dot(&self.c, x) / self.gamma >= -error {
@@ -162,7 +190,8 @@ impl ScaledProblem {
         self.hessian.add_symmetric_mul(1., x, px);
         ax.fill(0.);
         self.at.add_transpose_mul(1., x, ax);
-        let mut rises = zip(self.limit_values(x), &self.limits);
+        self.set_row_values(x, rows);
+        let mut rises = zip(self.limit_values(rows), &self.limits);
         let proven = self.dual_norm(px) <= error
             && self.primal_norm(ax, &[]) <= error
             && rises.all(|(rise, limit)| rise / self.f[limit.row] <= error);
