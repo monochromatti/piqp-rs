@@ -36,6 +36,8 @@ where $P$ is positive semidefinite. $P = 0$ gives a linear program.
   multipliers or a direction that show why.
 - **Repeated solves.** Values, limits and settings can change between solves
   without a new analysis of the problem or new memory.
+- **Warm starts.** A solve can start from the last solution or from a guess, which
+  saves iterations when a problem differs little from the previous one.
 
 ## Quick start
 
@@ -100,6 +102,44 @@ let solution = solver.solve();
 Neither `update` nor `solve` allocates memory. The one exception is a buffer that
 `faer` creates once per thread for large or dense problems.
 
+### Warm starts
+
+With the setting `warm_start`, every solve starts from the last solution:
+
+```rust
+let settings = Settings { warm_start: true, ..Settings::default() };
+let mut solver = Solver::new(&problem, settings)?;
+solver.solve(); // there is no solution yet, so this start is cold
+problem.b[0] = 1.2;
+solver.update(&problem)?;
+solver.solve(); // starts from the first solution
+```
+
+Two methods start from a guess of your own, whatever the setting:
+
+```rust
+solver.solve_from(&earlier)?; // a `Solution`, with all multipliers
+solver.solve_from_x(&x)?; // the variables alone
+```
+
+The multipliers matter. Without them, the solver estimates them from `x`, and the
+guess saves fewer iterations.
+
+The accuracy is that of a cold start, and so are the tests for infeasibility. If
+a warm start gets stuck, the solver starts again from its standard starting
+point. The iteration limit covers both attempts. A poor guess can therefore take
+more iterations than a cold start.
+
+The example `predictive_control` steers a chain of masses, and solves 200 similar
+problems with 450 variables for each row of this table. It shows the mean
+iterations and the time per period, including the update:
+
+| Disturbance | Cold start | Last solution | Last solution, moved by one period |
+| ---: | ---: | ---: | ---: |
+| 0.5 | 8.4, 2.7 ms | 7.2, 2.2 ms | **6.6, 2.0 ms** |
+| 0.1 | 6.1, 2.0 ms | **5.0, 1.5 ms** | **5.0, 1.5 ms** |
+| 0.01 | 6.0, 1.9 ms | 4.8, 1.5 ms | **4.0, 1.2 ms** |
+
 ### Settings
 
 `Settings` documents every field. These matter most:
@@ -109,6 +149,7 @@ Neither `update` nor `solve` allocates memory. The one exception is a buffer tha
 | `eps_abs`, `eps_rel` | `1e-8`, `1e-9` | Error allowed in the constraints and the gradient. |
 | `eps_gap_abs`, `eps_gap_rel` | `1e-8`, `1e-9` | Difference allowed between the primal and dual objectives. |
 | `max_iter` | `250` | Iterations before giving up. |
+| `warm_start` | `false` | Whether `solve` starts from the last solution. |
 | `kkt_form` | `Full` | Which multipliers are eliminated from the linear systems. |
 
 `KktForm::Full` is the most accurate form. The others can be faster when each
@@ -170,6 +211,9 @@ The implementation differs from the paper in these points:
 - The starting point keeps the difference between each slack and its multiplier
   and sets their product to the common mean, instead of shifting all by the same
   amount.
+- A warm start applies the same map to a guess, as
+  [Chen, Goulart and Jones](https://arxiv.org/abs/2512.00693) propose. The product
+  is a tenth of the error that the guess leaves in the new problem.
 - Steps cover up to 0.99 of the distance to a limit instead of 0.995, and the
   proximal weights shrink faster when an error stalls.
 - If a linear system is solved inaccurately, it is factorized with a small
@@ -180,8 +224,6 @@ The implementation differs from the paper in these points:
 - All matrices are sparse. The dense and multistage solvers of the C++ project
   have no counterpart here, nor do its derivatives of the solution.
 - Factorizations use one thread.
-- Every solve starts from the standard starting point, not from the previous
-  solution.
 - `P` is not checked for negative curvature.
 
 ## Development

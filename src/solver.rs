@@ -20,6 +20,7 @@ mod start;
 
 use crate::kkt::KktSystem;
 use crate::scaled::{Point, Quality, ScaledProblem, Violation};
+use crate::solution::check_guess;
 use crate::{Error, Info, Problem, Settings, Solution, Status};
 use std::iter::zip;
 use std::mem::replace;
@@ -88,9 +89,9 @@ struct State {
 }
 
 impl State {
-    fn new(settings: &Settings) -> Self {
+    fn new(settings: &Settings, iterations: usize) -> Self {
         Self {
-            iterations: 0,
+            iterations,
             weights: [settings.rho_init, settings.delta_init],
             floor: settings.reg_min,
             stalled: [0; 2],
@@ -150,6 +151,9 @@ const PROGRESS: f64 = 0.95;
 const FAR_FROM_CENTER: f64 = 0.9;
 /// Steps without a new center before the proximal terms may become very weak.
 const STALLED_STEPS: usize = 7;
+/// A warm-started solve is stuck when the products `s z` add up to no more than
+/// this share of the duality gap allowed.
+const STUCK: f64 = 1e-6;
 /// Factorizations with increased `ρ` and `δ` before giving up.
 const FACTORIZATIONS: usize = 10;
 
@@ -170,7 +174,7 @@ impl Solver {
             residual: point(),
             rhs: point(),
             step: point(),
-            state: State::new(&settings),
+            state: State::new(&settings, 0),
             problem: scaled,
         })
     }
@@ -210,18 +214,54 @@ impl Solver {
         Ok(())
     }
 
-    /// Solves the current problem from the standard starting point.
+    /// Solves the current problem from the standard starting point. With
+    /// [`Settings::warm_start`], starts from the last solution instead, if there is
+    /// one.
     pub fn solve(&mut self) -> &Solution {
-        self.state = State::new(&self.settings);
-        let status = if self.start() {
-            self.iterate()
-        } else {
-            Status::NumericalFailure
-        };
-        self.problem.store(&self.point, &mut self.solution);
-        self.solution.status = status;
-        self.solution.info = self.state.info();
-        &self.solution
+        let warm = self.settings.warm_start && self.solution.status == Status::Solved;
+        if warm {
+            self.problem.load(&self.solution, &mut self.point);
+        }
+        self.run(warm)
+    }
+
+    /// Solves the current problem from the solution of a similar one. A close guess
+    /// saves iterations. To build a guess, clone an earlier solution and change its
+    /// values. Its status and `info` do not matter.
+    ///
+    /// If the solver gets stuck on the way from the guess, it starts again from the
+    /// standard starting point. `max_iter` limits the sum of both attempts, so a
+    /// poor guess can take more iterations than [`solve`](Self::solve) and, for
+    /// hard problems, reach the limit.
+    pub fn solve_from(&mut self, guess: &Solution) -> Result<&Solution, Error> {
+        let ScaledProblem { n, p, m, .. } = self.problem;
+        guess.check_guess(n, p, m)?;
+        self.problem.load(guess, &mut self.point);
+        Ok(self.run(true))
+    }
+
+    /// Like [`solve_from`](Self::solve_from), but from the variables alone. The
+    /// solver estimates the multipliers, which costs as much as the standard
+    /// starting point. The guess saves fewer iterations than a whole solution.
+    ///
+    /// ```
+    /// use piqp::{CscMatrix, Problem, Settings, Solver, Status};
+    ///
+    /// // minimize ½ x² - x subject to x ≤ 3
+    /// let problem = Problem::new(CscMatrix::from_rows(&[[1.]]), vec![-1.])
+    ///     .bounds(vec![f64::NEG_INFINITY], vec![3.]);
+    /// let mut solver = Solver::new(&problem, Settings::default())?;
+    /// let solution = solver.solve_from_x(&[0.9])?;
+    /// assert_eq!(solution.status, Status::Solved);
+    /// assert!((solution.x[0] - 1.).abs() < 1e-7);
+    /// # Ok::<(), piqp::Error>(())
+    /// ```
+    pub fn solve_from_x(&mut self, x: &[f64]) -> Result<&Solution, Error> {
+        check_guess("length of x in the guess", x, self.problem.n)?;
+        self.problem.load_x(x, &mut self.point);
+        self.state = State::new(&self.settings, 0);
+        self.estimate_multipliers();
+        Ok(self.run(true))
     }
 
     /// The result of the last solve.
@@ -229,8 +269,34 @@ impl Solver {
         &self.solution
     }
 
-    /// Algorithm 1 of the paper, from the starting point in `point`.
-    fn iterate(&mut self) -> Status {
+    /// Solves from the guess in `point` if `warm`. Without a guess, or if that attempt
+    /// fails, solves from the standard starting point.
+    ///
+    /// The second attempt is needed because `s` and `z` of a pair can both be close
+    /// to zero near a guess. If the new solution needs one of them, it may be unable
+    /// to grow again. The cold start keeps all pairs away from zero for longer.
+    fn run(&mut self, warm: bool) -> &Solution {
+        let mut status = Status::NumericalFailure;
+        self.state = State::new(&self.settings, 0);
+        if warm {
+            self.warm_start();
+            status = self.iterate(warm);
+        }
+        if status == Status::NumericalFailure {
+            self.state = State::new(&self.settings, self.state.iterations);
+            if self.cold_start() {
+                status = self.iterate(false);
+            }
+        }
+        self.problem.store(&self.point, &mut self.solution);
+        self.solution.status = status;
+        self.solution.info = self.state.info();
+        &self.solution
+    }
+
+    /// Algorithm 1 of the paper, from the starting point in `point`. After a warm
+    /// start, being stuck counts as a numerical failure.
+    fn iterate(&mut self, warm: bool) -> Status {
         let settings = self.settings;
         self.recenter([true; 2]);
         self.evaluate();
@@ -238,10 +304,10 @@ impl Solver {
         if settings.accepts(&now) {
             return Status::Solved;
         }
-        for step in 1..=settings.max_iter {
-            self.state.iterations = step;
-            // Keeps divisions by `z` safe. The raised products count in the `μ` before
-            // the step but not in the one after it.
+        for step in 1..=settings.max_iter - self.state.iterations {
+            self.state.iterations += 1;
+            // Keeps divisions by `z` safe. The place matters: the raised products count
+            // in the `μ` before the step, but would hide that a warm start is stuck.
             for z in self.point.z.iter_mut().filter(|z| **z < f64::EPSILON) {
                 *z += f64::EPSILON;
             }
@@ -265,6 +331,9 @@ impl Solver {
             let fell = [fell(now.dual, last.dual), fell(now.primal, last.primal)];
             if let Some(status) = self.prove_unsolvable(fell) {
                 return status;
+            }
+            if warm && self.stuck(&last) && self.state.iterations < settings.max_iter {
+                return Status::NumericalFailure;
             }
 
             let accurate = [now.dual, now.primal].map(|error| settings.accurate(error));
@@ -304,6 +373,15 @@ impl Solver {
             return Some(Status::DualInfeasible);
         }
         None
+    }
+
+    /// Whether all products `s z` are negligible, and yet the duality gap is not and
+    /// falls slowly. Further steps then hardly move the pairs.
+    fn stuck(&self, last: &Quality) -> bool {
+        let now = &self.state.quality;
+        let allowed = self.settings.allowed_gap(now);
+        // Without active limits, the sum is zero.
+        now.products > 0. && now.products < STUCK * allowed && now.gap.size > 0.5 * last.gap.size
     }
 
     /// Factorizes at the current point and runs `solve`. If either fails, starts

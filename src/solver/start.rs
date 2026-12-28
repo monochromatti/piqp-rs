@@ -7,23 +7,37 @@
 //! ```text
 //! s - z = v,  s z = μ    gives    s = (v + √(v² + 4 μ)) / 2,  z = s - v.
 //! ```
+//!
+//! For `μ → 0` it becomes the projection `s = max(v, 0)`, `z = max(-v, 0)`.
+//!
+//! The cold start applies the map to the solution of one linear system. The warm
+//! start applies it to a guess, as Chen, Goulart and Jones propose in "A
+//! warmstarting technique for general conic optimization in interior point
+//! methods" (arXiv 2512.00693). With `μ` near the residual that the projected guess
+//! leaves in the new problem, the change of `s` and `z` is of the same size as the
+//! error that is already there.
 
 use super::Solver;
 use crate::scaled::Point;
+use crate::sparse::largest;
 use std::iter::zip;
 
 /// Smallest product `s z` at the start.
 const SMALLEST_PRODUCT: f64 = 1e-10;
+/// Product `s z` of a warm start, relative to the residual of the guess.
+const WARM_PRODUCT: f64 = 0.1;
+/// Smallest slack in the estimate of the multipliers.
+const SMALLEST_SLACK: f64 = 1e-4;
 
 impl Solver {
-    /// Chooses the starting point. One linear solve with
+    /// Chooses the starting point without a guess. One linear solve with
     /// `s = z = 1` minimizes the objective plus penalties on the constraints and
     /// slacks. It gives `s = -z`, so the signs still have to be corrected.
     ///
     /// The paper shifts all entries of `s` and `z` by the most negative one, after
     /// which one large violation has moved every entry far away. Here the mean
     /// product after such a shift only serves as the target `μ` of the map.
-    pub(super) fn start(&mut self) -> bool {
+    pub(super) fn cold_start(&mut self) -> bool {
         self.point.x.fill(0.);
         self.point.s.fill(1.);
         self.point.z.fill(1.);
@@ -49,13 +63,68 @@ impl Solver {
         }
         true
     }
+
+    /// Moves the guess in `x`, `y` and `z` into the interior. The slacks follow from
+    /// `x`, so a limit that the guess exceeds has a negative one, which the
+    /// projection turns into a multiplier.
+    pub(super) fn warm_start(&mut self) {
+        self.set_slacks();
+        self.map_pairs(0.);
+        self.evaluate();
+        let Point { x, y, z, .. } = &self.residual;
+        let error = largest([x, y, z].into_iter().flatten().copied());
+        self.map_pairs((WARM_PRODUCT * error).max(SMALLEST_PRODUCT));
+    }
+
+    /// Estimates `y` and `z` for a guess of `x` alone. They are the forces that hold
+    /// `x` in place against the slope of the objective. One linear solve finds
+    /// them, for constraints that yield in proportion to their slack: those near
+    /// their limit take most of the force.
+    pub(super) fn estimate_multipliers(&mut self) {
+        self.set_slacks();
+        for s in &mut self.point.s {
+            *s = s.max(SMALLEST_SLACK);
+        }
+        self.point.z.fill(1.);
+        let solved = self.factorized(|solver| {
+            let (problem, x, rhs) = (&solver.problem, &solver.point.x, &mut solver.rhs);
+            problem.evaluate_x(x, rhs);
+            rhs.z.fill(0.);
+            rhs.s.fill(0.);
+            solver.kkt.solve(problem, rhs, &mut solver.step)
+        });
+        if !solved {
+            // The variables alone still help.
+            self.step.y.fill(0.);
+            self.step.z.fill(0.);
+        }
+        self.point.y.copy_from_slice(&self.step.y);
+        for (z, dz) in zip(&mut self.point.z, &self.step.z) {
+            *z = dz.max(0.);
+        }
+    }
+
+    /// `s = h - H x`, which may be negative.
+    fn set_slacks(&mut self) {
+        let (problem, Point { x, s, .. }) = (&self.problem, &mut self.point);
+        for (s, (h, value)) in zip(s, zip(&problem.h, problem.limit_values(x))) {
+            *s = h - value;
+        }
+    }
+
+    /// Applies the map to every pair.
+    fn map_pairs(&mut self, mu: f64) {
+        for (s, z) in zip(&mut self.point.s, &mut self.point.z) {
+            (*s, *z) = pair(*s - *z, mu);
+        }
+    }
 }
 
-/// The positive numbers `a` and `b` with the given `a - b` and `a b`.
+/// The numbers `a, b ≥ 0` with the given `a - b` and `a b`.
 fn pair(difference: f64, product: f64) -> (f64, f64) {
     // The larger root first, which adds numbers of the same sign.
     let root = (difference.abs() + (difference * difference + 4. * product).sqrt()) / 2.;
-    let other = product / root;
+    let other = if root > 0. { product / root } else { 0. };
     if difference > 0. {
         (root, other)
     } else {

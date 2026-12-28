@@ -23,6 +23,10 @@ pub(crate) struct Quality {
     pub primal: Violation,
     /// Of `xᵀ P x + cᵀ x + bᵀ y + hᵀ z = 0`, the difference of the objectives.
     pub gap: Violation,
+    /// `sᵀ z`, which equals the gap when the other violations are zero. Leaves out
+    /// multipliers below `EPSILON`: they are rounding errors, which a limit far away
+    /// would magnify.
+    pub products: f64,
     /// [`Point::mean_product`], in scaled units.
     pub mu: f64,
 }
@@ -75,6 +79,8 @@ impl ScaledProblem {
         let terms = [curvature, linear, forces[0], forces[1]].map(|v| v / self.gamma);
         let primal_objective = terms[0] / 2. + terms[1];
         let dual_objective = -(terms[0] / 2. + terms[2] + terms[3]);
+        let pairs = zip(&v.s, &v.z).filter(|(_, z)| **z >= f64::EPSILON);
+        let products: f64 = pairs.map(|(s, z)| s * z).sum();
         Quality {
             primal_objective,
             dual_objective,
@@ -90,6 +96,7 @@ impl ScaledProblem {
                 size: (primal_objective - dual_objective).abs(),
                 terms: max(&terms),
             },
+            products: products / self.gamma,
             mu: v.mean_product(),
         }
     }

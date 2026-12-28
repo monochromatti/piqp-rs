@@ -1,5 +1,7 @@
 //! The result of a solve.
 
+use crate::Error;
+
 /// How a solve ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -26,7 +28,7 @@ pub enum Status {
 /// Progress of a solve, in the units of the problem.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Info {
-    /// Newton steps taken.
+    /// Newton steps taken, including those before a restart.
     pub iterations: usize,
     /// `½ xᵀ P x + cᵀ x`.
     pub primal_objective: f64,
@@ -83,5 +85,33 @@ impl Solution {
             x_upper_z: vec![0.; n],
             info: Info::default(),
         }
+    }
+
+    /// Checks that the values can serve as a guess for a problem of this size.
+    pub(crate) fn check_guess(&self, n: usize, p: usize, m: usize) -> Result<(), Error> {
+        for (rule, values, expected) in [
+            ("length of x in the guess", &self.x, n),
+            ("length of y in the guess", &self.y, p),
+            ("length of z_lower in the guess", &self.z_lower, m),
+            ("length of z_upper in the guess", &self.z_upper, m),
+            ("length of x_lower_z in the guess", &self.x_lower_z, n),
+            ("length of x_upper_z in the guess", &self.x_upper_z, n),
+        ] {
+            check_guess(rule, values, expected)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn check_guess(
+    rule: &'static str,
+    values: &[f64],
+    expected: usize,
+) -> Result<(), Error> {
+    Error::check_size(rule, values.len(), expected)?;
+    if values.iter().all(|v| v.is_finite()) {
+        Ok(())
+    } else {
+        Err(Error::Value("a guess must be finite"))
     }
 }

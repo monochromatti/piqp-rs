@@ -295,6 +295,32 @@ impl ScaledProblem {
         largest(y.chain(z))
     }
 
+    /// Reads a guess, except for the slacks. Negative multipliers of limits count as
+    /// zero.
+    pub fn load(&self, guess: &Solution, out: &mut Point) {
+        self.load_x(&guess.x, out);
+        for (out, (y, e)) in zip(&mut out.y, zip(&guess.y, &self.e)) {
+            *out = y * self.gamma / e;
+        }
+        let z = [
+            &guess.z_lower,
+            &guess.z_upper,
+            &guess.x_lower_z,
+            &guess.x_upper_z,
+        ];
+        for (out, limit) in zip(&mut out.z, &self.limits) {
+            let (block, i) = self.place(limit);
+            *out = z[block][i].max(0.) * self.gamma / self.f[limit.row];
+        }
+    }
+
+    /// Reads the variables of a guess.
+    pub fn load_x(&self, x: &[f64], out: &mut Point) {
+        for (out, (x, d)) in zip(&mut out.x, zip(x, &self.d)) {
+            *out = x / d;
+        }
+    }
+
     /// Writes a point as a solution.
     pub fn store(&self, point: &Point, out: &mut Solution) {
         for (out, (x, d)) in zip(&mut out.x, zip(&point.x, &self.d)) {
