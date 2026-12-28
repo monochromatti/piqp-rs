@@ -2,6 +2,7 @@
 //! conditions, or the proof that no solution exists.
 
 use piqp::{CscMatrix, Error, KktForm, Problem, Settings, Solution, Solver, Status};
+use std::time::Instant;
 
 const INF: f64 = f64::INFINITY;
 const FORMS: [KktForm; 4] = [
@@ -522,6 +523,27 @@ fn the_iteration_limit_is_respected() {
     let solution = solver.solve();
     assert_eq!(solution.status, Status::MaxIterations);
     assert_eq!(solution.info.iterations, 2);
+}
+
+#[test]
+fn a_solve_ends_at_its_deadline_and_can_go_on_later() {
+    let problem = mixed(1, 20);
+    let settings = Settings {
+        warm_start: true,
+        ..Settings::default()
+    };
+    let expired = Settings {
+        deadline: Some(Instant::now()),
+        ..settings
+    };
+    let mut solver = Solver::new(&problem, expired).unwrap();
+    let solution = solver.solve();
+    assert_eq!(solution.status, Status::TimeLimit);
+    assert_eq!(solution.info.iterations, 0);
+
+    // The point where a solve was stopped is no starting point for the next one.
+    solver.set_settings(settings).unwrap();
+    assert_eq!(*solver.solve(), solve(&problem, KktForm::Full));
 }
 
 #[test]

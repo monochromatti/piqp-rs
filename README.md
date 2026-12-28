@@ -83,6 +83,7 @@ Check `solution.status` before using the values:
 | `PrimalInfeasible` | No point satisfies the constraints. The multipliers prove it. |
 | `DualInfeasible` | The objective falls without limit in the direction `x`. |
 | `MaxIterations` | The iteration limit was reached. The solution is the last iterate. |
+| `TimeLimit` | The deadline passed. The solution is the last iterate. |
 | `NumericalFailure` | The linear systems could not be solved accurately enough. |
 
 `solution.info` holds the objectives, the remaining errors and the number of
@@ -149,6 +150,7 @@ iterations and the time per period, including the update:
 | `eps_abs`, `eps_rel` | `1e-8`, `1e-9` | Error allowed in the constraints and the gradient. |
 | `eps_gap_abs`, `eps_gap_rel` | `1e-8`, `1e-9` | Difference allowed between the primal and dual objectives. |
 | `max_iter` | `250` | Iterations before giving up. |
+| `deadline` | `None` | When to give up, checked before each iteration. |
 | `warm_start` | `false` | Whether `solve` starts from the last solution. |
 | `kkt_form` | `Full` | Which multipliers are eliminated from the linear systems. |
 

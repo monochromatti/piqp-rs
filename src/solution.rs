@@ -9,6 +9,9 @@ pub enum Status {
     Solved,
     /// The iteration limit was reached. The solution is the last iterate.
     MaxIterations,
+    /// [`Settings::deadline`](crate::Settings::deadline) passed. The solution is
+    /// the last iterate.
+    TimeLimit,
     /// No point satisfies the constraints. The multipliers of the solution prove
     /// it: with `z = z_upper - z_lower` and `w = x_upper_z - x_lower_z`, they give
     /// `Aᵀ y + Gᵀ z + w = 0`, while the same combination of the right-hand sides is

@@ -25,6 +25,7 @@ use crate::vector::{dot, longest_step};
 use crate::{Error, Info, Problem, Settings, Solution, Status};
 use std::iter::zip;
 use std::mem::replace;
+use std::time::Instant;
 
 /// A problem prepared for repeated solves.
 ///
@@ -313,6 +314,9 @@ impl Solver {
             return Status::Solved;
         }
         for step in 1..=settings.max_iter - self.state.iterations {
+            if settings.deadline.is_some_and(|end| Instant::now() >= end) {
+                return Status::TimeLimit;
+            }
             self.state.iterations += 1;
             // Keeps divisions by `z` safe. The place matters: the raised products count
             // in the `μ` before the step, but would hide that a warm start is stuck.

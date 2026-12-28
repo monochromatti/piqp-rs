@@ -2,6 +2,7 @@
 
 use crate::scaled::{Quality, Violation};
 use crate::{Error, KktForm};
+use std::time::Instant;
 
 /// Accuracy, limits and tuning of a [`Solver`](crate::Solver).
 ///
@@ -34,6 +35,9 @@ pub struct Settings {
     pub eps_dual_infeasible: f64,
     /// Newton steps before giving up.
     pub max_iter: usize,
+    /// When to give up. The solver looks at the clock before each Newton step, so
+    /// it can end one step late. Setting up a problem is not interrupted.
+    pub deadline: Option<Instant>,
     /// Whether [`Solver::solve`](crate::Solver::solve) starts from the last solution.
     /// This saves iterations when a problem differs little from the previous one.
     pub warm_start: bool,
@@ -70,6 +74,7 @@ impl Default for Settings {
             eps_primal_infeasible: 1e-4,
             eps_dual_infeasible: 1e-4,
             max_iter: 250,
+            deadline: None,
             warm_start: false,
             kkt_form: KktForm::Full,
             scaling_iter: 10,
