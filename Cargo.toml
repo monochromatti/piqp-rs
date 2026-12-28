@@ -23,3 +23,7 @@ lto = "thin"
 
 [lints.rust]
 missing_docs = "warn"
+
+[lints.clippy]
+# Loops over an index read like the equations.
+needless_range_loop = "allow"

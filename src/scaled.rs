@@ -6,9 +6,9 @@
 //! to a row and has a sign, `+1` for an upper limit and `-1` for a lower one, so
 //! row `k` of `H` is that row times the sign.
 //!
-//! Ruiz equilibration (2001) scales the problem to `D P D · γ`, `E A D`, `F G D`
-//! and `B D` for the variables' limits, with positive diagonal `D`, `E`, `F`, `B` and
-//! a factor `γ` on the objective. Every row and column of
+//! Ruiz equilibration (2001) scales the problem to `D P D · γ`, `E A D` and
+//! `F [G; I] D`, with positive diagonal `D`, `E` and `F` and a factor `γ` on the
+//! objective. Every row and column of
 //!
 //! ```text
 //! P  Aᵀ Gᵀ I
@@ -17,10 +17,16 @@
 //! I
 //! ```
 //!
-//! then has a largest entry close to one.
+//! then has a largest entry close to one. Only this module knows the factors:
+//! norms, objectives and [`Solution`]s are in the units of the caller.
+
+mod optimality;
 
 use crate::problem::INFINITE;
-use crate::{CscMatrix, Error, Problem};
+use crate::sparse::largest;
+use crate::{CscMatrix, Error, Problem, Settings, Solution};
+pub(crate) use optimality::{Quality, Violation};
+use std::iter::zip;
 
 /// One finite limit of a row.
 #[derive(Clone, Copy, Debug)]
@@ -29,19 +35,46 @@ pub(crate) struct Limit {
     pub sign: f64,
 }
 
-/// A matrix in the layout of the solver, and where its values come from.
+/// An iterate, a residual or a step.
 #[derive(Clone, Debug)]
-struct Source {
-    /// The caller's matrix. Its pattern must not change.
-    original: CscMatrix,
-    /// The position in `original` of each stored value.
-    position: Vec<usize>,
+pub(crate) struct Point {
+    pub x: Vec<f64>,
+    pub y: Vec<f64>,
+    /// One entry for each finite limit, as in `s`.
+    pub z: Vec<f64>,
+    pub s: Vec<f64>,
 }
 
-impl Source {
-    fn reload(&self, next: &CscMatrix, out: &mut CscMatrix) {
-        for (v, &k) in out.values_mut().iter_mut().zip(&self.position) {
-            *v = next.values()[k];
+impl Point {
+    pub fn new(problem: &ScaledProblem) -> Self {
+        let limits = 2 * problem.f.len();
+        let mut point = Self {
+            x: vec![0.; problem.n],
+            y: vec![0.; problem.p],
+            z: Vec::with_capacity(limits),
+            s: Vec::with_capacity(limits),
+        };
+        point.resize(problem);
+        point
+    }
+
+    /// Follows a change in the number of finite limits.
+    pub fn resize(&mut self, problem: &ScaledProblem) {
+        self.z.resize(problem.limits.len(), 0.);
+        self.s.resize(problem.limits.len(), 0.);
+    }
+
+    /// Becomes `a - b`, except for the slacks.
+    pub fn set_difference(&mut self, a: &Self, b: &Self) {
+        let blocks = [
+            (&mut self.x, &a.x, &b.x),
+            (&mut self.y, &a.y, &b.y),
+            (&mut self.z, &a.z, &b.z),
+        ];
+        for (out, a, b) in blocks {
+            for (out, (a, b)) in zip(out, zip(a, b)) {
+                *out = a - b;
+            }
         }
     }
 }
@@ -54,153 +87,134 @@ pub(crate) struct ScaledProblem {
     pub m: usize,
     /// The upper triangle of `P`.
     pub hessian: CscMatrix,
-    pub c: Vec<f64>,
+    /// `Aᵀ` and `[Gᵀ I]`, whose columns are the rows of the constraints.
     pub at: CscMatrix,
-    pub b: Vec<f64>,
     pub gt: CscMatrix,
-    /// Row `m + j` is `variable_row[j] * x[j]`.
-    pub variable_row: Vec<f64>,
-    /// Finite limits by increasing row, the lower limit of a row first.
-    pub limits: Vec<Limit>,
+    pub c: Vec<f64>,
+    pub b: Vec<f64>,
     /// The right-hand side of each limit, times its sign.
     pub h: Vec<f64>,
-    /// `D`, `E`, `F` followed by `B`, and `γ`.
-    pub x_scale: Vec<f64>,
-    pub equality_scale: Vec<f64>,
-    pub row_scale: Vec<f64>,
-    pub cost_scale: f64,
-    sources: [Source; 3],
-    /// Largest absolute entry of each column and row during equilibration.
-    norms: [Vec<f64>; 3],
+    /// Finite limits by increasing row, the lower limit of a row first.
+    pub limits: Vec<Limit>,
+
+    d: Vec<f64>,
+    e: Vec<f64>,
+    f: Vec<f64>,
+    gamma: f64,
+    /// `P`, `A` and `G` of the first problem, whose patterns must not change.
+    original: [CscMatrix; 3],
+    /// The position in `at` and `gt` of each entry of `A` and `G`.
+    position: [Vec<usize>; 2],
+    /// Factors of one pass of equilibration, for `d`, `e` and `f`.
+    factors: [Vec<f64>; 3],
 }
 
 impl ScaledProblem {
-    pub fn new(problem: &Problem, iterations: usize, scale_cost: bool) -> Result<Self, Error> {
+    pub fn new(problem: &Problem, settings: &Settings) -> Result<Self, Error> {
         problem.validate()?;
         let (n, p, m) = (problem.c.len(), problem.b.len(), problem.h_lower.len());
-        let (hessian, p_position) = problem.p.upper_triangle();
-        let (at, a_position) = problem.a.transpose();
-        let (gt, g_position) = problem.g.transpose();
-        let source = |original: &CscMatrix, position| Source {
-            original: original.clone(),
-            position,
-        };
+        let upper = upper_triangle(&problem.p).map(|(i, j, _)| (i, j));
+        let (hessian, _) = CscMatrix::from_places(n, n, upper.collect());
+        let rows = problem.a.entries().map(|(i, j, _)| (j, i));
+        let (at, a_position) = CscMatrix::from_places(n, p, rows.collect());
+        let rows = problem.g.entries().map(|(i, j, _)| (j, i));
+        let rows = rows.chain((0..n).map(|j| (j, m + j)));
+        let (gt, g_position) = CscMatrix::from_places(n, m + n, rows.collect());
         let mut scaled = Self {
             n,
             p,
             m,
             hessian,
-            c: vec![0.; n],
             at,
-            b: vec![0.; p],
             gt,
-            variable_row: vec![0.; n],
-            limits: Vec::with_capacity(2 * (m + n)),
+            c: vec![0.; n],
+            b: vec![0.; p],
             h: Vec::with_capacity(2 * (m + n)),
-            x_scale: vec![0.; n],
-            equality_scale: vec![0.; p],
-            row_scale: vec![0.; m + n],
-            cost_scale: 1.,
-            sources: [
-                source(&problem.p, p_position),
-                source(&problem.a, a_position),
-                source(&problem.g, g_position),
-            ],
-            norms: [vec![0.; n], vec![0.; p], vec![0.; m + n]],
+            limits: Vec::with_capacity(2 * (m + n)),
+            d: vec![0.; n],
+            e: vec![0.; p],
+            f: vec![0.; m + n],
+            gamma: 1.,
+            original: [&problem.p, &problem.a, &problem.g].map(CscMatrix::clone),
+            position: [a_position, g_position],
+            factors: [vec![0.; n], vec![0.; p], vec![0.; m + n]],
         };
-        scaled.load(problem, iterations, scale_cost);
+        scaled.set_values(problem, settings);
         Ok(scaled)
     }
 
     /// Takes new values for the same patterns, and scales them afresh.
-    pub fn update(
-        &mut self,
-        problem: &Problem,
-        iterations: usize,
-        scale_cost: bool,
-    ) -> Result<(), Error> {
+    pub fn update(&mut self, problem: &Problem, settings: &Settings) -> Result<(), Error> {
         problem.validate()?;
         let next = [("P", &problem.p), ("A", &problem.a), ("G", &problem.g)];
-        for (source, (name, matrix)) in self.sources.iter().zip(next) {
-            if !source.original.same_pattern(matrix) {
+        for (original, (name, matrix)) in zip(&self.original, next) {
+            if !original.same_pattern(matrix) {
                 return Err(Error::Pattern(name));
             }
         }
-        self.load(problem, iterations, scale_cost);
+        self.set_values(problem, settings);
         Ok(())
     }
 
-    fn load(&mut self, problem: &Problem, iterations: usize, scale_cost: bool) {
-        self.sources[0].reload(&problem.p, &mut self.hessian);
-        self.sources[1].reload(&problem.a, &mut self.at);
-        self.sources[2].reload(&problem.g, &mut self.gt);
-        self.c.copy_from_slice(&problem.c);
-        self.equilibrate(iterations, scale_cost);
-
-        for ((b, &value), &scale) in self.b.iter_mut().zip(&problem.b).zip(&self.equality_scale) {
-            *b = value * scale;
+    fn set_values(&mut self, problem: &Problem, settings: &Settings) {
+        for (v, (_, _, next)) in zip(self.hessian.values_mut(), upper_triangle(&problem.p)) {
+            *v = next;
         }
+        self.gt.values_mut().fill(1.);
+        let constraints = [(&mut self.at, &problem.a), (&mut self.gt, &problem.g)];
+        for ((rows, next), position) in zip(constraints, &self.position) {
+            for (&k, &v) in zip(position, next.values()) {
+                rows.values_mut()[k] = v;
+            }
+        }
+        self.c.copy_from_slice(&problem.c);
+        self.equilibrate(settings);
+
+        self.b.copy_from_slice(&problem.b);
+        multiply(&mut self.b, &self.e);
         self.limits.clear();
         self.h.clear();
         let lower = problem.h_lower.iter().chain(&problem.x_lower);
         let upper = problem.h_upper.iter().chain(&problem.x_upper);
-        for (row, (&lower, &upper)) in lower.zip(upper).enumerate() {
+        for (row, (&lower, &upper)) in zip(lower, upper).enumerate() {
             for (sign, value) in [(-1., lower), (1., upper)] {
                 if value.abs() < INFINITE {
                     self.limits.push(Limit { row, sign });
-                    self.h.push(sign * value * self.row_scale[row]);
+                    self.h.push(sign * value * self.f[row]);
                 }
             }
         }
     }
 
-    fn equilibrate(&mut self, iterations: usize, scale_cost: bool) {
-        self.x_scale.fill(1.);
-        self.equality_scale.fill(1.);
-        self.row_scale.fill(1.);
-        self.variable_row.fill(1.);
-        self.cost_scale = 1.;
-        for _ in 0..iterations {
-            let [columns, equalities, rows] = &mut self.norms;
-            columns.copy_from_slice(&self.variable_row);
-            rows[self.m..].copy_from_slice(&self.variable_row);
-            let raise = |norm: &mut f64, v: f64| *norm = norm.max(v.abs());
-            for j in 0..self.n {
-                for (i, v) in self.hessian.column(j) {
-                    raise(&mut columns[i], v);
-                    raise(&mut columns[j], v);
-                }
+    fn equilibrate(&mut self, settings: &Settings) {
+        for factors in [&mut self.d, &mut self.e, &mut self.f] {
+            factors.fill(1.);
+        }
+        self.gamma = 1.;
+        for _ in 0..settings.scaling_iter {
+            // The largest entries of the columns and rows become the factors.
+            let [d, e, f] = &mut self.factors;
+            set_column_norms(&self.hessian, d);
+            for (rows, norms) in [(&self.at, &mut *e), (&self.gt, &mut *f)] {
+                norms.fill(0.);
+                rows.entries().for_each(|(j, i, v)| {
+                    d[j] = d[j].max(v.abs());
+                    norms[i] = norms[i].max(v.abs());
+                });
             }
-            for (matrix, norms) in [(&self.at, &mut *equalities), (&self.gt, &mut *rows)] {
-                for (r, norm) in norms.iter_mut().take(matrix.ncols()).enumerate() {
-                    *norm = 0.;
-                    for (i, v) in matrix.column(r) {
-                        raise(&mut columns[i], v);
-                        raise(norm, v);
-                    }
-                }
-            }
-            // The norms become the factors of this pass.
             let mut change = 0f64;
-            for norm in columns
-                .iter_mut()
-                .chain(equalities.iter_mut())
-                .chain(rows.iter_mut())
-            {
-                *norm = 1. / limited(*norm).sqrt();
-                change = change.max((1. - *norm).abs());
+            for factor in [&mut *d, &mut *e, &mut *f].into_iter().flatten() {
+                *factor = 1. / limited(*factor).sqrt();
+                change = change.max((1. - *factor).abs());
             }
-            self.hessian.scale(columns, columns);
-            self.at.scale(columns, equalities);
-            self.gt.scale(columns, &rows[..self.m]);
-            for (j, &d) in columns.iter().enumerate() {
-                self.c[j] *= d;
-                self.variable_row[j] *= d * rows[self.m + j];
-                self.x_scale[j] *= d;
-            }
-            multiply(&mut self.equality_scale, equalities);
-            multiply(&mut self.row_scale, rows);
-            if scale_cost {
+            self.hessian.scale(d, d);
+            self.at.scale(d, e);
+            self.gt.scale(d, f);
+            multiply(&mut self.c, d);
+            multiply(&mut self.d, d);
+            multiply(&mut self.e, e);
+            multiply(&mut self.f, f);
+            if settings.scale_cost {
                 self.scale_cost();
             }
             if change < 1e-3 {
@@ -212,75 +226,139 @@ impl ScaledProblem {
     /// Scales the objective by the mean size of the columns of `P` that are not
     /// empty, or by the largest cost coefficient if that is greater.
     fn scale_cost(&mut self) {
-        let columns = &mut self.norms[0];
-        columns.fill(0.);
-        for j in 0..self.n {
-            for (i, v) in self.hessian.column(j) {
-                columns[i] = columns[i].max(v.abs());
-                columns[j] = columns[j].max(v.abs());
-            }
-        }
+        let columns = &mut self.factors[0];
+        set_column_norms(&self.hessian, columns);
         let filled = columns.iter().filter(|&&v| v > 0.).count();
         let mean = limited(columns.iter().sum::<f64>() / filled.max(1) as f64);
-        let largest = self.c.iter().fold(mean, |max, v| max.max(v.abs()));
+        let largest = mean.max(largest(self.c.iter().copied()));
         let factor = 1. / limited(largest);
-        self.hessian
-            .values_mut()
-            .iter_mut()
-            .for_each(|v| *v *= factor);
-        self.c.iter_mut().for_each(|v| *v *= factor);
-        self.cost_scale *= factor;
+        for v in self.hessian.values_mut().iter_mut().chain(&mut self.c) {
+            *v *= factor;
+        }
+        self.gamma *= factor;
     }
 
-    /// `out = [G x; B D x]`, the value of every row.
-    pub fn rows(&self, x: &[f64], out: &mut [f64]) {
-        out.fill(0.);
-        let (rows, variables) = out.split_at_mut(self.m);
-        self.gt.add_transpose_mul(1., x, rows);
-        for ((out, &scale), &x) in variables.iter_mut().zip(&self.variable_row).zip(x) {
-            *out = scale * x;
+    /// The entry of each row that limits a variable.
+    pub fn beta(&self) -> &[f64] {
+        &self.gt.values()[self.gt.nnz() - self.n..]
+    }
+
+    /// `H x`, one value for each limit.
+    pub fn limit_values(&self, x: &[f64]) -> impl Iterator<Item = f64> {
+        let (mut last, mut value) = (usize::MAX, 0.);
+        self.limits.iter().map(move |&Limit { row, sign }| {
+            if row != last {
+                value = self.gt.column(row).map(|(j, v)| v * x[j]).sum();
+                last = row;
+            }
+            sign * value
+        })
+    }
+
+    /// `out += Hᵀ z`.
+    pub fn add_limit_forces(&self, z: &[f64], out: &mut [f64]) {
+        let mut z = z.iter();
+        for limits in self.limits.chunk_by(|a, b| a.row == b.row) {
+            let force: f64 = zip(limits, &mut z).map(|(limit, z)| limit.sign * z).sum();
+            for (j, v) in self.gt.column(limits[0].row) {
+                out[j] += v * force;
+            }
         }
     }
 
-    /// `rows = Σ sign · z` over the limits of each row, then `out += Hᵀ z`.
-    pub fn add_limit_forces(&self, z: &[f64], rows: &mut [f64], out: &mut [f64]) {
-        rows.fill(0.);
-        for (limit, &z) in self.limits.iter().zip(z) {
-            rows[limit.row] += limit.sign * z;
-        }
-        let (rows, variables) = rows.split_at(self.m);
-        self.gt.add_mul(1., rows, out);
-        for ((out, &scale), &force) in out.iter_mut().zip(&self.variable_row).zip(variables) {
-            *out += scale * force;
-        }
+    /// Largest entry of the variables `D x`.
+    pub fn x_norm(&self, x: &[f64]) -> f64 {
+        largest(zip(x, &self.d).map(|(x, d)| x * d))
     }
 
-    /// Largest entry of a dual residual in the caller's units.
+    /// Largest entry of the multipliers `E y / γ` and `F z / γ`.
+    pub fn multiplier_norm(&self, y: &[f64], z: &[f64]) -> f64 {
+        let y = zip(y, &self.e).map(|(y, e)| y * e);
+        let z = zip(z, &self.limits).map(|(z, limit)| z * self.f[limit.row]);
+        largest(y.chain(z)) / self.gamma
+    }
+
+    /// Largest entry of the gradient `D⁻¹ r / γ`.
     pub fn dual_norm(&self, r: &[f64]) -> f64 {
-        largest(r.iter().zip(&self.x_scale).map(|(r, d)| r / d)) / self.cost_scale
+        largest(zip(r, &self.d).map(|(r, d)| r / d)) / self.gamma
     }
 
-    /// Largest entry of an equality residual in the caller's units.
-    pub fn equality_norm(&self, r: &[f64]) -> f64 {
-        largest(r.iter().zip(&self.equality_scale).map(|(r, e)| r / e))
+    /// Largest entry of the constraint values `E⁻¹ y` and `F⁻¹ z`.
+    pub fn primal_norm(&self, y: &[f64], z: &[f64]) -> f64 {
+        let y = zip(y, &self.e).map(|(y, e)| y / e);
+        let z = zip(z, &self.limits).map(|(z, limit)| z / self.f[limit.row]);
+        largest(y.chain(z))
     }
 
-    /// Largest value of a limit, slack or residual in the caller's units.
-    pub fn limit_norm(&self, r: &[f64]) -> f64 {
-        let scale = self.limits.iter().map(|limit| self.row_scale[limit.row]);
-        largest(r.iter().zip(scale).map(|(r, f)| r / f))
+    /// Reads a guess, except for the slacks. Negative multipliers of limits count as
+    /// zero.
+    pub fn load(&self, guess: &Solution, out: &mut Point) {
+        self.load_x(&guess.x, out);
+        for (out, (y, e)) in zip(&mut out.y, zip(&guess.y, &self.e)) {
+            *out = y * self.gamma / e;
+        }
+        let z = [
+            &guess.z_lower,
+            &guess.z_upper,
+            &guess.x_lower_z,
+            &guess.x_upper_z,
+        ];
+        for (out, limit) in zip(&mut out.z, &self.limits) {
+            let (block, i) = self.place(limit);
+            *out = z[block][i].max(0.) * self.gamma / self.f[limit.row];
+        }
+    }
+
+    /// Reads the variables of a guess.
+    pub fn load_x(&self, x: &[f64], out: &mut Point) {
+        for (out, (x, d)) in zip(&mut out.x, zip(x, &self.d)) {
+            *out = x / d;
+        }
+    }
+
+    /// Writes a point as a solution.
+    pub fn store(&self, point: &Point, out: &mut Solution) {
+        for (out, (x, d)) in zip(&mut out.x, zip(&point.x, &self.d)) {
+            *out = x * d;
+        }
+        for (out, (y, e)) in zip(&mut out.y, zip(&point.y, &self.e)) {
+            *out = y * e / self.gamma;
+        }
+        let mut z = [
+            &mut out.z_lower,
+            &mut out.z_upper,
+            &mut out.x_lower_z,
+            &mut out.x_upper_z,
+        ];
+        z.iter_mut().for_each(|z| z.fill(0.));
+        for (value, limit) in zip(&point.z, &self.limits) {
+            let (block, i) = self.place(limit);
+            z[block][i] = value * self.f[limit.row] / self.gamma;
+        }
+    }
+
+    /// Which of `[z_lower, z_upper, x_lower_z, x_upper_z]` holds the multiplier of a
+    /// limit, and where.
+    fn place(&self, limit: &Limit) -> (usize, usize) {
+        let upper = usize::from(limit.sign > 0.);
+        match limit.row.checked_sub(self.m) {
+            None => (upper, limit.row),
+            Some(j) => (2 + upper, j),
+        }
     }
 }
 
-/// The largest absolute value. NaN if a value is NaN.
-pub(crate) fn largest(values: impl Iterator<Item = f64>) -> f64 {
-    values.fold(0., |max: f64, v| {
-        if max.is_nan() || v.abs() <= max {
-            max
-        } else {
-            v.abs()
-        }
-    })
+fn upper_triangle(matrix: &CscMatrix) -> impl Iterator<Item = (usize, usize, f64)> {
+    matrix.entries().filter(|(i, j, _)| i <= j)
+}
+
+/// Largest entry of each column of the symmetric matrix with this upper triangle.
+fn set_column_norms(upper: &CscMatrix, norms: &mut [f64]) {
+    norms.fill(0.);
+    upper.entries().for_each(|(i, j, v)| {
+        norms[i] = norms[i].max(v.abs());
+        norms[j] = norms[j].max(v.abs());
+    });
 }
 
 /// Empty rows keep their scale, and very large entries are reduced in steps.
@@ -289,7 +367,7 @@ fn limited(norm: f64) -> f64 {
 }
 
 fn multiply(values: &mut [f64], factors: &[f64]) {
-    for (v, f) in values.iter_mut().zip(factors) {
-        *v *= f;
+    for (v, factor) in zip(values, factors) {
+        *v *= factor;
     }
 }

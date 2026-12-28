@@ -17,8 +17,8 @@ use faer::{Conj, MatMut, Par, Side, Spec};
 
 /// A symmetric matrix of fixed pattern and its factors.
 pub(crate) struct Ldlt {
-    /// The upper triangle of the matrix by columns.
     size: usize,
+    /// The upper triangle by columns.
     col_ptr: Vec<u32>,
     row_idx: Vec<u32>,
     values: Vec<f64>,
@@ -26,10 +26,6 @@ pub(crate) struct Ldlt {
     factor: Vec<f64>,
     work: MemBuffer,
 }
-
-/// A pivot was zero.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ZeroPivot;
 
 impl Ldlt {
     /// Orders and analyses the pattern of a symmetric matrix, given by its
@@ -69,8 +65,8 @@ impl Ldlt {
         &mut self.values
     }
 
-    /// Computes `L` and `D` from the values.
-    pub fn factorize(&mut self) -> Result<(), ZeroPivot> {
+    /// Computes `L` and `D` from the values. Returns false if a pivot is zero.
+    pub fn factorize(&mut self) -> bool {
         let (n, stack) = (self.size, MemStack::new(&mut self.work));
         let pattern =
             SymbolicSparseColMatRef::new_checked(n, n, &self.col_ptr, None, &self.row_idx);
@@ -85,8 +81,7 @@ impl Ldlt {
                 stack,
                 Spec::default(),
             )
-            .map(|_| ())
-            .map_err(|_| ZeroPivot)
+            .is_ok()
     }
 
     /// Replaces the right-hand side `b` by the solution.
@@ -146,7 +141,7 @@ mod tests {
             let matrix = sample(n, negative);
             let mut factors = Ldlt::new(&matrix).unwrap();
             factors.values_mut().copy_from_slice(matrix.values());
-            factors.factorize().unwrap();
+            assert!(factors.factorize());
             let b: Vec<f64> = (0..n).map(|i| (i as f64).sin()).collect();
             let mut x = b.clone();
             factors.solve(&mut x);
@@ -161,12 +156,12 @@ mod tests {
         let mut matrix = sample(30, 10);
         let mut factors = Ldlt::new(&matrix).unwrap();
         factors.values_mut().copy_from_slice(matrix.values());
-        factors.factorize().unwrap();
+        assert!(factors.factorize());
         for (k, v) in matrix.values_mut().iter_mut().enumerate() {
             *v *= 1. + 0.1 * (k as f64).cos();
         }
         factors.values_mut().copy_from_slice(matrix.values());
-        factors.factorize().unwrap();
+        assert!(factors.factorize());
         let mut x = vec![1.; 30];
         factors.solve(&mut x);
         let mut residual = vec![1.; 30];
@@ -180,9 +175,9 @@ mod tests {
         let matrix = CscMatrix::from_rows(&[[1., 1.], [0., 1.]]);
         let mut factors = Ldlt::new(&matrix).unwrap();
         factors.values_mut().fill(1.);
-        assert_eq!(factors.factorize(), Err(ZeroPivot));
+        assert!(!factors.factorize());
         factors.values_mut()[2] = 3.;
-        factors.factorize().unwrap();
+        assert!(factors.factorize());
         let mut x = vec![3., 5.];
         factors.solve(&mut x);
         assert!((x[0] - 2.).abs() < 1e-15 && (x[1] - 1.).abs() < 1e-15);

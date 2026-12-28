@@ -115,11 +115,11 @@ solver.update(&problem)?;
 solver.solve(); // starts from the first solution
 ```
 
-`Solver::solve_from` starts from a guess of your own, whatever the setting:
+Two methods start from a guess of your own, whatever the setting:
 
 ```rust
 solver.solve_from(&earlier)?; // a `Solution`, with all multipliers
-solver.solve_from(&x)?; // the variables alone
+solver.solve_from_x(&x)?; // the variables alone
 ```
 
 The multipliers matter. Without them, the solver estimates them from `x`, and the
@@ -164,7 +164,7 @@ The comparison uses the [C++ solver](https://github.com/PREDICT-EPFL/piqp), vers
 | Test set | Problems | Solved | Solved by C++ | Time relative to C++ |
 | --- | ---: | ---: | ---: | ---: |
 | Maros–Mészáros (quadratic) | 138 | **138** | **138** | 1.19 |
-| Netlib (linear) | 94 | **89** | 86 | 1.44 |
+| Netlib (linear) | 94 | **90** | 86 | 1.46 |
 
 The last column is the geometric mean over the problems that both solve. A
 typical small problem takes slightly longer than in C++. Large problems with
@@ -172,11 +172,11 @@ much fill in the factorization are often faster:
 
 | Problem | piqp-rs | C++ |
 | --- | ---: | ---: |
-| CVXQP3_L | **2.5 s** | 31.4 s |
-| CVXQP1_L | **2.7 s** | 30.9 s |
-| CONT-300 | **6.9 s** | 21.9 s |
-| CONT-200 | **2.9 s** | 8.2 s |
-| BOYD2 | 12.5 s | **5.3 s** |
+| CVXQP3_L | **2.5 s** | 39.2 s |
+| CVXQP1_L | **2.6 s** | 29.8 s |
+| CONT-300 | **6.8 s** | 22.8 s |
+| CONT-200 | **2.9 s** | 7.1 s |
+| BOYD2 | 18.3 s | **5.3 s** |
 
 <details>
 <summary>Details</summary>
@@ -184,8 +184,10 @@ much fill in the factorization are often faster:
 - All 138 quadratic objectives agree with the C++ solver to a relative $10^{-6}$. On
   the linear programs 80bau3b, finnis, pilot and stair the two differ, and
   piqp-rs agrees with the HiGHS solver.
-- The linear programs cycle, greenbea, pilot-ja, pilot-we and pilot87 reach the
-  iteration limit.
+- The linear programs greenbea, pilot-ja, pilot-we and pilot87 reach the iteration
+  limit.
+- Rounding errors decide the number of iterations of a few hard problems. BOYD2
+  took between 142 and 225 when only the order of a sum changed.
 - Of the 29 infeasible Netlib problems, 26 are recognized as infeasible and one,
   cplex1, as unbounded. The problems cplex2 and gran reach the iteration limit. The
   C++ solver gives the same answers.

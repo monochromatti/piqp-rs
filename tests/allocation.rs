@@ -80,7 +80,7 @@ fn updates_and_solves_allocate_nothing() {
                         solver.update(&second).unwrap();
                         solver.solve().status
                     },
-                    solver.solve_from(&guess).unwrap().status,
+                    solver.solve_from_x(&guess).unwrap().status,
                     {
                         solver.set_settings(warm).unwrap();
                         solver.update(&first).unwrap();
