@@ -1,21 +1,41 @@
 # piqp-rs
 
-A Rust implementation of PIQP, the proximal interior-point method for convex
-quadratic programs by Schwan, Jiang, Kuhn and Jones
-([paper](https://arxiv.org/abs/2304.00290),
-[C++ solver](https://github.com/PREDICT-EPFL/piqp)). It solves
+[![Rust](https://github.com/monochromatti/piqp-rs/actions/workflows/rust.yml/badge.svg)](https://github.com/monochromatti/piqp-rs/actions/workflows/rust.yml)
+[![License](https://img.shields.io/badge/license-MIT%20AND%20BSD--2--Clause-blue)](#license)
+[![Rust 1.98+](https://img.shields.io/badge/rust-1.98%2B-orange)](rust-toolchain.toml)
 
-```text
-minimize    ½ xᵀ P x + cᵀ x
-subject to  A x = b
-            h_lower ≤ G x ≤ h_upper
-            x_lower ≤ x ≤ x_upper
+An accurate solver for sparse convex quadratic programs, written in Rust.
+
+piqp-rs implements PIQP, the proximal interior-point method of
+[Schwan, Jiang, Kuhn and Jones](https://arxiv.org/abs/2304.00290). It solves
+
+```math
+\begin{aligned}
+\underset{x}{\text{minimize}} \quad & \tfrac{1}{2} x^\top P x + c^\top x \\
+\text{subject to} \quad & A x = b, \\
+& h_l \le G x \le h_u, \\
+& x_l \le x \le x_u,
+\end{aligned}
 ```
 
-for sparse matrices and a positive semidefinite `P`, which may be zero. The
-constraints may be linearly dependent. The crate is written in Rust without
-bindings to C or C++, and uses [`faer`](https://crates.io/crates/faer) to factorize
-sparse matrices.
+where $P$ is positive semidefinite. $P = 0$ gives a linear program.
+
+**[Quick start](#quick-start)** · **[Usage](#usage)** ·
+**[Performance](#performance)** · **[Method](#method)** ·
+**[Contributing](CONTRIBUTING.md)**
+
+## Features
+
+- **Pure Rust.** There are no bindings to C or C++, and the crate contains no
+  `unsafe` code. [`faer`](https://crates.io/crates/faer) factorizes the sparse
+  matrices.
+- **High accuracy.** The default settings ask for errors near $10^{-8}$.
+- **Robust.** Constraints may be linearly dependent, and all 138 problems of the
+  Maros–Mészáros test set are solved with the default settings.
+- **Proofs of infeasibility.** If a problem has no solution, the solver returns
+  multipliers or a direction that show why.
+- **Repeated solves.** Values, limits and settings can change between solves
+  without a new analysis of the problem or new memory.
 
 ## Quick start
 
@@ -27,50 +47,121 @@ piqp = { git = "https://github.com/monochromatti/piqp-rs" }
 ```rust
 use piqp::{CscMatrix, Problem, Settings, Solver, Status};
 
-// minimize 3 x₁² + 2 x₂² - x₁ - 4 x₂
-// subject to x₁ - 2 x₂ = 1, x₁ - x₂ ≤ 0.2, 2 x₁ ≤ -1, -1 ≤ x₁ ≤ 1
-let inf = f64::INFINITY;
-let p = CscMatrix::from_rows(&[[6., 0.], [0., 4.]]);
-let a = CscMatrix::from_rows(&[[1., -2.]]);
-let g = CscMatrix::from_rows(&[[1., -1.], [2., 0.]]);
-let mut problem = Problem::new(p, vec![-1., -4.])
-    .equalities(a, vec![1.])
-    .inequalities(g, vec![-inf, -inf], vec![0.2, -1.])
-    .bounds(vec![-1., -inf], vec![1., inf]);
+fn main() -> Result<(), piqp::Error> {
+    // minimize    3 x₁² + 2 x₂² - x₁ - 4 x₂
+    // subject to  x₁ - 2 x₂ = 1
+    //             x₁ - x₂ ≤ 0.2,  2 x₁ ≤ -1
+    //             -1 ≤ x₁ ≤ 1
+    let inf = f64::INFINITY;
+    let p = CscMatrix::from_rows(&[[6., 0.], [0., 4.]]);
+    let a = CscMatrix::from_rows(&[[1., -2.]]);
+    let g = CscMatrix::from_rows(&[[1., -1.], [2., 0.]]);
+    let problem = Problem::new(p, vec![-1., -4.])
+        .equalities(a, vec![1.])
+        .inequalities(g, vec![-inf, -inf], vec![0.2, -1.])
+        .bounds(vec![-1., -inf], vec![1., inf]);
 
-let mut solver = Solver::new(&problem, Settings::default())?;
-let solution = solver.solve();
-assert_eq!(solution.status, Status::Solved);
-println!("{:?}", solution.x); // about [-0.6, -0.8]
-
-// Solve again with other values in the same pattern.
-problem.b[0] = 1.2;
-solver.update(&problem)?;
-solver.solve();
+    let mut solver = Solver::new(&problem, Settings::default())?;
+    let solution = solver.solve();
+    assert_eq!(solution.status, Status::Solved);
+    println!("{:?}", solution.x); // about [-0.6, -0.8]
+    Ok(())
+}
 ```
 
-Check `solution.status` before using the values. If no point satisfies the
-constraints, the status is `PrimalInfeasible` and the multipliers prove it. If
-the objective falls without limit, the status is `DualInfeasible` and `x` is the
-direction of descent.
+## Usage
 
-`update` accepts new values for every matrix and vector, and finite limits may
-become infinite or the reverse. Neither `update` nor `solve` allocates memory,
-apart from one buffer per thread that `faer` creates for large or dense problems.
+### Reading the result
 
-`Settings::kkt_form` selects which multipliers are eliminated before the linear
-systems are factorized. The default keeps all of them, which is the most accurate
-choice. Eliminating the constraints can be faster when each has few entries.
+Check `solution.status` before using the values:
+
+| Status | Meaning |
+| --- | --- |
+| `Solved` | `x` and the multipliers have the requested accuracy. |
+| `PrimalInfeasible` | No point satisfies the constraints. The multipliers prove it. |
+| `DualInfeasible` | The objective falls without limit in the direction `x`. |
+| `MaxIterations` | The iteration limit was reached. The solution is the last iterate. |
+| `NumericalFailure` | The linear systems could not be solved accurately enough. |
+
+`solution.info` holds the objectives, the remaining errors and the number of
+iterations. `Solution` documents the signs of the multipliers.
+
+### Solving again with new values
+
+`Solver::update` takes a problem with the same pattern of nonzeros. Finite limits
+may become infinite and the other way around.
+
+```rust
+problem.b[0] = 1.2;
+solver.update(&problem)?;
+let solution = solver.solve();
+```
+
+Neither `update` nor `solve` allocates memory. The one exception is a buffer that
+`faer` creates once per thread for large or dense problems.
+
+### Settings
+
+`Settings` documents every field. These matter most:
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `eps_abs`, `eps_rel` | `1e-8`, `1e-9` | Error allowed in the constraints and the gradient. |
+| `eps_gap_abs`, `eps_gap_rel` | `1e-8`, `1e-9` | Difference allowed between the primal and dual objectives. |
+| `max_iter` | `250` | Iterations before giving up. |
+| `kkt_form` | `Full` | Which multipliers are eliminated from the linear systems. |
+
+`KktForm::Full` is the most accurate form. The others can be faster when each
+constraint has few entries, but are less accurate on badly scaled linear
+programs.
+
+## Performance
+
+The comparison uses the [C++ solver](https://github.com/PREDICT-EPFL/piqp), version
+0.8.1. Both run with their default settings on one thread.
+
+| Test set | Problems | Solved | Solved by C++ | Time relative to C++ |
+| --- | ---: | ---: | ---: | ---: |
+| Maros–Mészáros (quadratic) | 138 | **138** | **138** | 1.19 |
+| Netlib (linear) | 94 | **89** | 86 | 1.44 |
+
+The last column is the geometric mean over the problems that both solve. A
+typical small problem takes slightly longer than in C++. Large problems with
+much fill in the factorization are often faster:
+
+| Problem | piqp-rs | C++ |
+| --- | ---: | ---: |
+| CVXQP3_L | **2.5 s** | 31.4 s |
+| CVXQP1_L | **2.7 s** | 30.9 s |
+| CONT-300 | **6.9 s** | 21.9 s |
+| CONT-200 | **2.9 s** | 8.2 s |
+| BOYD2 | 12.5 s | **5.3 s** |
+
+<details>
+<summary>Details</summary>
+
+- All 138 quadratic objectives agree with the C++ solver to a relative $10^{-6}$. On
+  the linear programs 80bau3b, finnis, pilot and stair the two differ, and
+  piqp-rs agrees with the HiGHS solver.
+- The linear programs cycle, greenbea, pilot-ja, pilot-we and pilot87 reach the
+  iteration limit.
+- Of the 29 infeasible Netlib problems, 26 are recognized as infeasible and one,
+  cplex1, as unbounded. The problems cplex2 and gran reach the iteration limit. The
+  C++ solver gives the same answers.
+- Times were measured once and depend on the machine.
+  [CONTRIBUTING.md](CONTRIBUTING.md#benchmarks) shows how to repeat them.
+
+</details>
 
 ## Method
 
 Each iteration takes a predictor and a corrector step of an interior-point
-method. Proximal terms with the weights `ρ` and `δ` keep the variables and
+method. Proximal terms with the weights $\rho$ and $\delta$ keep the variables and
 multipliers near the previous iterates. They make the linear systems solvable
-for dependent constraints and for `P = 0`, and their weights shrink as the
+for dependent constraints and for $P = 0$, and their weights shrink as the
 solution comes closer. The module headers in `src` state the equations.
 
-The crate differs from the paper in these points:
+The implementation differs from the paper in these points:
 
 - Limits may have two sides, and limits on variables cost no extra unknowns.
 - Infeasible and unbounded problems are recognized, each with a proof.
@@ -82,43 +173,7 @@ The crate differs from the paper in these points:
 - If a linear system is solved inaccurately, it is factorized with a small
   shift, and iterative refinement removes the effect.
 
-Some of these follow the C++ solver.
-
-## Results
-
-Both solvers with their default settings, which ask for errors near 10⁻⁸, on one
-thread. The reference is the C++ solver, version 0.8.1.
-
-| Problems | Solved | C++ solved | Time relative to C++ |
-| --- | --- | --- | --- |
-| Maros–Mészáros, 138 quadratic programs | 138 | 138 | 1.19 |
-| Netlib, 94 linear programs | 89 | 86 | 1.44 |
-
-The last column is the geometric mean over the problems that both solve, so the
-crate is slower on a typical small problem. It is faster on large problems with
-much fill in the factorization:
-
-| Problem | Seconds | C++ seconds |
-| --- | --- | --- |
-| CVXQP1_L | 2.7 | 30.9 |
-| CVXQP3_L | 2.5 | 31.4 |
-| CONT-300 | 6.9 | 21.9 |
-| CONT-200 | 2.9 | 8.2 |
-| BOYD2 | 12.5 | 5.3 |
-
-All 138 quadratic objectives agree to a relative 10⁻⁶. Four linear ones do not:
-80bau3b, finnis, pilot and stair. There, this crate agrees with the HiGHS solver.
-The crate reaches the iteration limit on the linear programs cycle, greenbea,
-pilot-ja, pilot-we and pilot87.
-
-Of the 29 infeasible Netlib problems, the crate recognizes 26 as infeasible and
-one, cplex1, as unbounded. It reaches the iteration limit on cplex2 and gran. The
-C++ solver gives the same answers.
-
-[CONTRIBUTING.md](CONTRIBUTING.md) shows how to repeat the measurements. Times
-depend on the machine and were measured once.
-
-## Limits
+### Limitations
 
 - All matrices are sparse. The dense and multistage solvers of the C++ project
   have no counterpart here, nor do its derivatives of the solution.
@@ -126,15 +181,39 @@ depend on the machine and were measured once.
 - Every solve starts from the standard starting point, not from the previous
   solution.
 - `P` is not checked for negative curvature.
-- `set_settings` cannot change `kkt_form`, which needs a new `Solver`.
 
 ## Development
 
-Nix supplies Rust and all tools: run `nix develop`, then `cargo nextest run`. See
-[CONTRIBUTING.md](CONTRIBUTING.md). Without Nix, use Rust 1.98 or newer.
+Nix supplies Rust and all tools:
+
+```sh
+nix develop
+cargo nextest run
+```
+
+Without Nix, use Rust 1.98 or newer. [CONTRIBUTING.md](CONTRIBUTING.md) describes the
+checks, the structure of the code and the benchmarks.
+
+## Citation
+
+The method is the work of the authors of PIQP. If you use it in scientific work,
+please cite their paper:
+
+```bibtex
+@inproceedings{schwan2023piqp,
+  author    = {Schwan, Roland and Jiang, Yuning and Kuhn, Daniel and Jones, Colin N.},
+  title     = {{PIQP}: A Proximal Interior-Point Quadratic Programming Solver},
+  booktitle = {IEEE Conference on Decision and Control (CDC)},
+  year      = {2023},
+  pages     = {1088--1093},
+  doi       = {10.1109/CDC49753.2023.10383915}
+}
+```
+
+This project is independent of the authors of PIQP.
 
 ## License
 
 The code is available under the [MIT license](LICENSE). The rules for the
 proximal weights and the stopping tests draw on the C++ solver, whose
-[BSD license](LICENSE-PIQP) applies to them.
+[BSD 2-Clause license](LICENSE-PIQP) applies to them.

@@ -12,6 +12,10 @@ cargo test --doc
 
 `nix build` runs the tests in a clean environment.
 
+Commit messages and the titles of pull requests follow
+[Conventional Commits](https://www.conventionalcommits.org), such as
+`feat: add warm starts` or `fix: reserve memory for new limits`.
+
 ## Structure
 
 The public API is re-exported from `lib.rs`. The implementation is under `src`:
