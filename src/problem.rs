@@ -100,13 +100,7 @@ impl Problem {
             ("x_upper is as long as c", self.x_upper.len(), n),
         ];
         for (rule, found, expected) in sizes {
-            if found != expected {
-                return Err(Error::Dimension {
-                    rule,
-                    found,
-                    expected,
-                });
-            }
+            Error::check_size(rule, found, expected)?;
         }
         let matrices = [&self.p, &self.a, &self.g];
         let entries = matrices.iter().flat_map(|matrix| matrix.values());

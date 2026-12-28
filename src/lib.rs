@@ -7,13 +7,15 @@ mod ldlt;
 mod problem;
 mod scaled;
 mod settings;
+mod solution;
 mod solver;
 mod sparse;
 
 pub use kkt::KktForm;
 pub use problem::{INFINITE, Problem};
 pub use settings::Settings;
-pub use solver::{Info, Solution, Solver, Status};
+pub use solution::{Info, Solution, Status};
+pub use solver::Solver;
 pub use sparse::CscMatrix;
 
 /// Why a problem or its settings were rejected.
@@ -44,4 +46,18 @@ pub enum Error {
     /// The linear system is too large to analyse.
     #[error("factorization: {0}")]
     Factorization(String),
+}
+
+impl Error {
+    fn check_size(rule: &'static str, found: usize, expected: usize) -> Result<(), Self> {
+        if found == expected {
+            Ok(())
+        } else {
+            Err(Self::Dimension {
+                rule,
+                found,
+                expected,
+            })
+        }
+    }
 }

@@ -24,8 +24,11 @@ The public API is re-exported from `lib.rs`. The implementation is under `src`:
 | --- | --- |
 | `problem`, `sparse` | The problem as the caller states it, and its matrices. |
 | `settings` | Accuracy, limits and tuning. |
-| `scaled` | The one-sided, equilibrated problem, and errors in the caller's units. |
-| `solver` | The iterations, stopping rules and proofs of infeasibility. |
+| `solution` | The result of a solve. |
+| `scaled` | The one-sided, equilibrated problem. Only this module knows the factors. |
+| `scaled::optimality` | The residuals of a point, and proofs that there is no solution. |
+| `solver` | The iterations. |
+| `solver::start` | The starting point. |
 | `kkt` | The linear system of a step and its reduction to a sparse matrix. |
 | `ldlt` | Sparse factorization by `faer`. |
 
@@ -33,7 +36,14 @@ Each module states its equations in the header. A change to an equation changes
 that text too. The names `ρ`, `δ`, `ξ`, `λ`, `ν`, `s` and `z` are those of the
 [paper](https://arxiv.org/abs/2304.00290).
 
-`update` and `solve` must not allocate memory. Reserve it in the constructors.
+- `Solver` holds all memory and decides the order of the steps. The other modules
+  compute: what they need comes in as arguments, and what they find goes out as a
+  return value or into a buffer that the caller passes.
+- Each module hides one difficulty behind few functions. Extend a module before
+  adding another.
+- Code reads like the equation that it computes. Loop over an index if an equation
+  has one.
+- `update` and `solve` must not allocate memory. Reserve it in the constructors.
 
 ## Tests
 

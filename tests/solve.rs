@@ -14,39 +14,24 @@ const FORMS: [KktForm; 4] = [
 /// `matrix x`.
 fn times(matrix: &CscMatrix, x: &[f64]) -> Vec<f64> {
     let mut out = vec![0.; matrix.nrows()];
-    for (j, x) in x.iter().enumerate() {
-        for k in matrix.col_ptr()[j]..matrix.col_ptr()[j + 1] {
-            out[matrix.row_idx()[k]] += matrix.values()[k] * x;
-        }
-    }
+    matrix.entries().for_each(|(i, j, v)| out[i] += v * x[j]);
     out
 }
 
 /// `matrixᵀ y`.
 fn transpose_times(matrix: &CscMatrix, y: &[f64]) -> Vec<f64> {
-    let columns = matrix.col_ptr().windows(2);
-    columns
-        .map(|w| {
-            let entries = w[0]..w[1];
-            entries
-                .map(|k| matrix.values()[k] * y[matrix.row_idx()[k]])
-                .sum()
-        })
-        .collect()
+    let mut out = vec![0.; matrix.ncols()];
+    matrix.entries().for_each(|(i, j, v)| out[j] += v * y[i]);
+    out
 }
 
 /// `P x`, of which only the upper triangle counts.
 fn curvature(p: &CscMatrix, x: &[f64]) -> Vec<f64> {
     let mut out = vec![0.; x.len()];
-    for j in 0..x.len() {
-        for k in p.col_ptr()[j]..p.col_ptr()[j + 1] {
-            let (i, v) = (p.row_idx()[k], p.values()[k]);
-            if i <= j {
-                out[i] += v * x[j];
-            }
-            if i < j {
-                out[j] += v * x[i];
-            }
+    for (i, j, v) in p.entries().filter(|(i, j, _)| i <= j) {
+        out[i] += v * x[j];
+        if i < j {
+            out[j] += v * x[i];
         }
     }
     out
@@ -210,16 +195,9 @@ fn mixed(seed: u64, n: usize) -> Problem {
     let feasible: Vec<f64> = (0..n).map(|_| random.signed()).collect();
     let equalities = n / 4;
     let unique = random.matrix(equalities, n, 0.3);
-    let mut entries = Vec::new();
-    for j in 0..n {
-        for k in unique.col_ptr()[j]..unique.col_ptr()[j + 1] {
-            let (i, v) = (unique.row_idx()[k], unique.values()[k]);
-            entries.push((i, j, v));
-            if i == 0 {
-                entries.push((equalities, j, 2. * v));
-            }
-        }
-    }
+    let first = unique.entries().filter(|(i, _, _)| *i == 0);
+    let repeated = first.map(|(_, j, v)| (equalities, j, 2. * v));
+    let entries = unique.entries().chain(repeated);
     let a = CscMatrix::from_triplets(equalities + 1, n, entries).unwrap();
     let b = times(&a, &feasible);
 
@@ -263,14 +241,7 @@ fn every_kkt_form_reaches_the_same_optimum() {
 fn the_form_of_the_curvature_matrix_does_not_matter() {
     let full = mixed(3, 12);
     let mut upper = full.clone();
-    let mut entries = Vec::new();
-    for j in 0..12 {
-        for k in full.p.col_ptr()[j]..full.p.col_ptr()[j + 1] {
-            if full.p.row_idx()[k] <= j {
-                entries.push((full.p.row_idx()[k], j, full.p.values()[k]));
-            }
-        }
-    }
+    let entries = full.p.entries().filter(|(i, j, _)| i <= j);
     upper.p = CscMatrix::from_triplets(12, 12, entries).unwrap();
     assert_ne!(full.p, upper.p);
     assert_eq!(solve(&full, KktForm::Full), solve(&upper, KktForm::Full));

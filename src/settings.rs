@@ -1,5 +1,6 @@
 //! Accuracy and tuning of the solver.
 
+use crate::scaled::{Quality, Violation};
 use crate::{Error, KktForm};
 
 /// Accuracy, limits and tuning of a [`Solver`](crate::Solver).
@@ -80,6 +81,19 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Whether a point is close enough to a solution.
+    pub(crate) fn accepts(&self, quality: &Quality) -> bool {
+        self.accurate(quality.primal)
+            && self.accurate(quality.dual)
+            && (!self.check_duality_gap || quality.gap.size <= self.allowed_gap(quality))
+    }
+    pub(crate) fn accurate(&self, error: Violation) -> bool {
+        error.size <= self.eps_abs + self.eps_rel * error.terms
+    }
+    pub(crate) fn allowed_gap(&self, quality: &Quality) -> f64 {
+        self.eps_gap_abs + self.eps_gap_rel * quality.gap.terms
+    }
+
     pub(crate) fn validate(&self) -> Result<(), Error> {
         let positive = [
             ("eps_abs", self.eps_abs),

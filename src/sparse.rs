@@ -1,6 +1,8 @@
-//! Compressed sparse column matrices and the products the solver needs.
+//! Compressed sparse column matrices, and the products and norms the solver needs.
 
 use crate::Error;
+use std::iter::zip;
+use std::ops::Range;
 
 /// A sparse matrix in compressed sparse column form.
 ///
@@ -61,28 +63,47 @@ impl CscMatrix {
         ncols: usize,
         entries: impl IntoIterator<Item = (usize, usize, f64)>,
     ) -> Result<Self, Error> {
-        let mut entries: Vec<_> = entries.into_iter().collect();
-        if entries.iter().any(|&(r, c, _)| r >= nrows || c >= ncols) {
+        let entries: Vec<_> = entries.into_iter().collect();
+        if entries.iter().any(|&(i, j, _)| i >= nrows || j >= ncols) {
             return Err(Error::Matrix("entry outside the matrix".into()));
         }
-        entries.sort_by_key(|&(r, c, _)| (c, r));
-        let mut col_ptr = vec![0; ncols + 1];
-        let (mut row_idx, mut values) = (Vec::new(), Vec::<f64>::new());
+        let places = entries.iter().map(|&(i, j, _)| (i, j)).collect();
+        let (mut out, position) = Self::from_places(nrows, ncols, places);
+        for (k, (_, _, v)) in zip(position, entries) {
+            out.values[k] += v;
+        }
+        if out.values.iter().all(|v| v.is_finite()) {
+            Ok(out)
+        } else {
+            Err(Error::Matrix("values must be finite".into()))
+        }
+    }
+
+    /// The zero matrix whose pattern holds the given `(row, column)` places, and the
+    /// position of each place among its entries.
+    pub(crate) fn from_places(
+        nrows: usize,
+        ncols: usize,
+        places: Vec<(usize, usize)>,
+    ) -> (Self, Vec<usize>) {
+        let mut order: Vec<usize> = (0..places.len()).collect();
+        order.sort_unstable_by_key(|&k| (places[k].1, places[k].0));
+        let mut out = Self::zeros(nrows, ncols);
+        let mut position = vec![0; places.len()];
         let mut last = None;
-        for (r, c, v) in entries {
-            if last == Some((r, c)) {
-                *values.last_mut().expect("an entry precedes its duplicate") += v;
-                continue;
+        for k in order {
+            let (i, j) = places[k];
+            if last.replace((i, j)) != Some((i, j)) {
+                out.row_idx.push(i);
+                out.col_ptr[j + 1] += 1;
             }
-            last = Some((r, c));
-            row_idx.push(r);
-            values.push(v);
-            col_ptr[c + 1] += 1;
+            position[k] = out.row_idx.len() - 1;
         }
         for j in 0..ncols {
-            col_ptr[j + 1] += col_ptr[j];
+            out.col_ptr[j + 1] += out.col_ptr[j];
         }
-        Self::new(nrows, ncols, col_ptr, row_idx, values)
+        out.values = vec![0.; out.row_idx.len()];
+        (out, position)
     }
 
     /// The nonzeros of a dense matrix given row by row.
@@ -143,63 +164,22 @@ impl CscMatrix {
         &mut self.values
     }
 
+    /// All stored entries as `(row, column, value)`, column by column.
+    pub fn entries(&self) -> impl Iterator<Item = (usize, usize, f64)> + '_ {
+        (0..self.ncols).flat_map(|j| self.column(j).map(move |(i, v)| (i, j, v)))
+    }
+
+    fn range(&self, j: usize) -> Range<usize> {
+        self.col_ptr[j]..self.col_ptr[j + 1]
+    }
     /// The rows and values of one column.
-    pub(crate) fn column(&self, j: usize) -> impl Iterator<Item = (usize, f64)> + Clone + '_ {
-        let range = self.col_ptr[j]..self.col_ptr[j + 1];
-        let rows = self.row_idx[range.clone()].iter().copied();
-        rows.zip(self.values[range].iter().copied())
+    pub(crate) fn column(&self, j: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
+        let (rows, values) = (&self.row_idx[self.range(j)], &self.values[self.range(j)]);
+        zip(rows, values).map(|(&i, &v)| (i, v))
     }
 
     pub(crate) fn same_pattern(&self, other: &Self) -> bool {
         self.nrows == other.nrows && self.col_ptr == other.col_ptr && self.row_idx == other.row_idx
-    }
-
-    /// The entries on and above the diagonal, and the position in `self` of
-    /// each.
-    pub(crate) fn upper_triangle(&self) -> (Self, Vec<usize>) {
-        let mut out = Self::zeros(self.nrows, self.ncols);
-        let mut source = Vec::new();
-        for j in 0..self.ncols {
-            for k in self.col_ptr[j]..self.col_ptr[j + 1] {
-                if self.row_idx[k] <= j {
-                    out.row_idx.push(self.row_idx[k]);
-                    out.values.push(self.values[k]);
-                    source.push(k);
-                }
-            }
-            out.col_ptr[j + 1] = source.len();
-        }
-        (out, source)
-    }
-
-    /// The transpose, and the position in `self` of each of its entries.
-    pub(crate) fn transpose(&self) -> (Self, Vec<usize>) {
-        let nnz = self.nnz();
-        let mut out = Self {
-            nrows: self.ncols,
-            ncols: self.nrows,
-            col_ptr: vec![0; self.nrows + 1],
-            row_idx: vec![0; nnz],
-            values: vec![0.; nnz],
-        };
-        for &r in &self.row_idx {
-            out.col_ptr[r + 1] += 1;
-        }
-        for j in 0..self.nrows {
-            out.col_ptr[j + 1] += out.col_ptr[j];
-        }
-        let mut next = out.col_ptr.clone();
-        let mut source = vec![0; nnz];
-        for j in 0..self.ncols {
-            for k in self.col_ptr[j]..self.col_ptr[j + 1] {
-                let at = &mut next[self.row_idx[k]];
-                out.row_idx[*at] = j;
-                out.values[*at] = self.values[k];
-                source[*at] = k;
-                *at += 1;
-            }
-        }
-        (out, source)
     }
 
     /// `out += scale * self * x`.
@@ -239,11 +219,26 @@ impl CscMatrix {
     /// Multiplies row `i` by `rows[i]` and column `j` by `cols[j]`.
     pub(crate) fn scale(&mut self, rows: &[f64], cols: &[f64]) {
         for (j, &cj) in cols.iter().enumerate() {
-            for k in self.col_ptr[j]..self.col_ptr[j + 1] {
+            for k in self.range(j) {
                 self.values[k] *= rows[self.row_idx[k]] * cj;
             }
         }
     }
+}
+
+pub(crate) fn dot(a: &[f64], b: &[f64]) -> f64 {
+    zip(a, b).map(|(a, b)| a * b).sum()
+}
+
+/// The largest absolute value. NaN if a value is NaN.
+pub(crate) fn largest(values: impl IntoIterator<Item = f64>) -> f64 {
+    values.into_iter().fold(0., |max: f64, v| {
+        if max.is_nan() || v.abs() <= max {
+            max
+        } else {
+            v.abs()
+        }
+    })
 }
 
 #[cfg(test)]
@@ -259,23 +254,22 @@ mod tests {
         let mut x = vec![0.; 3];
         a.add_transpose_mul(-1., &[1., 2.], &mut x);
         assert_eq!(x, [-1., 6., -10.]);
-        let (t, source) = a.transpose();
-        assert_eq!(t, CscMatrix::from_rows(&[[1., 0.], [0., -3.], [2., 4.]]));
-        assert!(
-            source
-                .iter()
-                .zip(t.values())
-                .all(|(&k, &v)| a.values()[k] == v)
-        );
     }
 
     #[test]
     fn symmetric_product_uses_both_triangles() {
-        let (u, _) = CscMatrix::from_rows(&[[2., 1.], [1., 5.]]).upper_triangle();
-        assert_eq!(u.nnz(), 3);
+        let u = CscMatrix::from_rows(&[[2., 1.], [0., 5.]]);
         let mut y = vec![0.; 2];
         u.add_symmetric_mul(1., &[3., 4.], &mut y);
         assert_eq!(y, [10., 23.]);
+    }
+
+    #[test]
+    fn places_know_their_position() {
+        let (matrix, position) = CscMatrix::from_places(2, 2, vec![(1, 1), (0, 0), (0, 1), (1, 1)]);
+        let places: Vec<_> = matrix.entries().map(|(i, j, _)| (i, j)).collect();
+        assert_eq!(places, [(0, 0), (0, 1), (1, 1)]);
+        assert_eq!(position, [2, 0, 1, 2]);
     }
 
     #[test]
