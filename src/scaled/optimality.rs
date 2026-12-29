@@ -147,10 +147,10 @@ impl ScaledProblem {
         self.at.add_mul(1., y, r);
         self.gt.add_mul(1., net, r);
         for (z, limit) in zip(&mut *z, &self.limits) {
-            if let Some(j) = limit.row.checked_sub(self.m)
-                && limit.sign * r[j] < 0.
+            if let Some(j) = limit.row().checked_sub(self.m)
+                && limit.sign() * r[j] < 0.
             {
-                *z -= limit.sign * r[j] / self.beta[j];
+                *z -= limit.sign() * r[j] / self.beta[j];
                 r[j] = 0.;
             }
         }
@@ -194,7 +194,7 @@ impl ScaledProblem {
         let mut rises = zip(self.limit_values(rows), &self.limits);
         let proven = self.dual_norm(px) <= error
             && self.primal_norm(ax, &[]) <= error
-            && rises.all(|(rise, limit)| rise / self.f[limit.row] <= error);
+            && rises.all(|(rise, limit)| rise / self.f[limit.row()] <= error);
         if proven {
             for (out, x) in zip(px, x) {
                 *out = x / size;

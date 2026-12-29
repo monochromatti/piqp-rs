@@ -49,7 +49,7 @@
 
 use crate::Error;
 use crate::ldlt::Ldlt;
-use crate::scaled::{Limit, Point, ScaledProblem};
+use crate::scaled::{Point, ScaledProblem};
 use crate::sparse::CscMatrix;
 use crate::vector::{add_scaled, all_finite, dot, largest, scale};
 use std::iter::zip;
@@ -105,9 +105,6 @@ struct Direction {
 
 pub(crate) struct KktSystem {
     factors: Ldlt,
-    /// The terms of the factorized matrix that only a new problem changes: all but
-    /// `ρ + β² d` and those with a compliance.
-    constant: Vec<f64>,
     /// The places in the factorized matrix of the entries of `P` and of the diagonal.
     hessian: Vec<u32>,
     diagonal: Vec<u32>,
@@ -159,7 +156,7 @@ impl KktSystem {
         terms.extend((0..n + kept).map(|k| (k, k)));
 
         let (pattern, position) = CscMatrix::from_places(n + kept, n + kept, terms);
-        let (mut factors, place) = Ldlt::new(&pattern)?;
+        let (factors, place) = Ldlt::new(&pattern)?;
         let places: Vec<u32> = position.into_iter().map(|k| place[k]).collect();
         let block = |range: Range<usize>, places: &[u32]| {
             let eliminated = range.end > kept;
@@ -174,7 +171,6 @@ impl KktSystem {
         let start = problem.hessian.nnz();
         let (limits, unknowns) = (2 * (m + n), || vec![0.; n + p + m]);
         let mut system = Self {
-            constant: vec![0.; factors.values_mut().len()],
             factors,
             hessian: places[..start].to_vec(),
             diagonal: places[ends[1]..].to_vec(),
@@ -205,33 +201,15 @@ impl KktSystem {
         Ok(system)
     }
 
-    /// Takes the values of the problem. Its patterns must be those of the first one.
+    /// Follows a change in the values of the problem. Its patterns must be those of the
+    /// first one.
     pub fn update(&mut self, problem: &ScaledProblem) {
-        self.constant.fill(0.);
-        for (&place, v) in zip(&self.hessian, problem.hessian.values()) {
-            self.constant[place as usize] += v;
-        }
-        // A row without limits is not part of the system: it becomes `-ν = 0`.
-        let limited = &mut self.row_load;
-        limited.fill(0.);
-        for limit in &problem.limits {
-            limited[limit.row] = 1.;
-        }
-        let [equalities, inequalities] = &mut self.blocks;
-        for (block, rows, limited) in [
-            (equalities, &problem.at, None),
-            (inequalities, &problem.gt, Some(limited)),
-        ] {
+        for (block, rows) in zip(&mut self.blocks, [&problem.at, &problem.gt]) {
             if block.eliminated {
                 let mut products = block.products.iter_mut();
                 for_each_product(rows, |_, _, v| {
                     *products.next().expect("the pattern has all products") = v;
                 });
-            } else {
-                for (&place, (_, r, v)) in zip(&block.places, rows.entries()) {
-                    let scale = limited.as_ref().map_or(1., |limited| limited[r]);
-                    self.constant[place as usize] += scale * v;
-                }
             }
         }
     }
@@ -255,7 +233,7 @@ impl KktSystem {
             .extend(zip(&self.s, &self.z_inverse).map(weight));
         self.row_weight.fill(0.);
         for (limit, w) in zip(&problem.limits, &self.limit_weight) {
-            self.row_weight[limit.row] += w;
+            self.row_weight[limit.row()] += w;
         }
         let (d, d_variables) = self.row_weight.split_at(problem.m);
         for (curvature, (beta, d)) in zip(&mut self.curvature, zip(&problem.beta, d_variables)) {
@@ -269,7 +247,10 @@ impl KktSystem {
         self.shift = if shifted { 1e-8 } else { 0. };
 
         let matrix = self.factors.values_mut();
-        matrix.copy_from_slice(&self.constant);
+        matrix.fill(0.);
+        for (&place, v) in zip(&self.hessian, problem.hessian.values()) {
+            matrix[place as usize] = *v;
+        }
         let (variables, multipliers) = self.diagonal.split_at(problem.n);
         for (&place, curvature) in zip(variables, &self.curvature) {
             matrix[place as usize] += curvature + self.shift;
@@ -285,9 +266,20 @@ impl KktSystem {
                     }
                 }
             } else {
-                for (&place, c) in zip(&multipliers[block.range.clone()], &block.compliance) {
-                    let c = if c.is_finite() { c + self.shift } else { 1. };
-                    matrix[place as usize] -= c;
+                for (&place, v) in zip(&block.places, rows.values()) {
+                    matrix[place as usize] = *v;
+                }
+                let diagonal = &multipliers[block.range.clone()];
+                for (r, (&place, c)) in zip(diagonal, &block.compliance).enumerate() {
+                    matrix[place as usize] = -(c + self.shift);
+                    if c.is_infinite() {
+                        // A row without limits is not part of the system: it becomes
+                        // `-ν = 0`.
+                        matrix[place as usize] = -1.;
+                        for &place in &block.places[rows.col_ptr()[r]..rows.col_ptr()[r + 1]] {
+                            matrix[place as usize] = 0.;
+                        }
+                    }
                 }
             }
         }
@@ -309,7 +301,7 @@ impl KktSystem {
         }
         self.row_load.fill(0.);
         for (limit, (w, q)) in zip(&problem.limits, zip(&self.limit_weight, &step.z)) {
-            self.row_load[limit.row] += limit.sign * (w * q);
+            self.row_load[limit.row()] += limit.sign() * (w * q);
         }
         let (load, load_variables) = self.row_load.split_at(m);
         let (x, multipliers) = self.rhs.split_at_mut(n);
@@ -331,13 +323,13 @@ impl KktSystem {
         let force = &multipliers[force];
 
         // Divide the force of each row among its limits.
-        let of_rows = problem.limits.partition_point(|limit| limit.row < m);
+        let of_rows = problem.limits.partition_point(|limit| limit.row() < m);
         let (limits, limits_variables) = problem.limits.split_at(of_rows);
         let (w, w_variables) = self.limit_weight.split_at(of_rows);
         let (dz, dz_variables) = step.z.split_at_mut(of_rows);
         let mut k = 0;
-        for limits in limits.chunk_by(|a, b| a.row == b.row) {
-            let force = force[limits[0].row];
+        for limits in limits.chunk_by(|a, b| a.row() == b.row()) {
+            let force = force[limits[0].row()];
             let (w, dz) = (&w[k..], &mut dz[k..]);
             if limits.len() == 2 {
                 // In terms of the force, which avoids subtracting nearly equal
@@ -346,20 +338,20 @@ impl KktSystem {
                 dz[0] = (-w[0] * force - shared) / (w[0] + w[1]);
                 dz[1] = (w[1] * force - shared) / (w[0] + w[1]);
             } else {
-                dz[0] = limits[0].sign * force;
+                dz[0] = limits[0].sign() * force;
             }
             k += limits.len();
         }
-        for (&Limit { row, sign }, (w, dz)) in zip(limits_variables, zip(w_variables, dz_variables))
-        {
-            let j = row - m;
-            *dz = w * (sign * (beta[j] * x[j]) - *dz);
+        for (limit, (w, dz)) in zip(limits_variables, zip(w_variables, dz_variables)) {
+            let j = limit.row() - m;
+            *dz = w * (limit.sign() * (beta[j] * x[j]) - *dz);
         }
         let pairs = zip(zip(&r.s, &self.s), zip(&step.z, &self.z_inverse));
         for (ds, ((r, s), (dz, z_inverse))) in zip(&mut step.s, pairs) {
             *ds = (r - s * dz) * z_inverse;
         }
-        [&step.x, &step.y, &step.z, &step.s]
+        // An infinite `Δz` gives such a `Δs`.
+        [&step.x, &step.y, &step.s]
             .into_iter()
             .all(|v| all_finite(v))
     }
