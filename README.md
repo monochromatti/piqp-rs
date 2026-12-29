@@ -189,12 +189,13 @@ with much fill in the factorization are often much faster:
 - The linear programs greenbea, pilot, pilot-ja, pilot-we and pilot87 reach the
   iteration limit.
 - Rounding errors decide the number of iterations of a few hard problems, and
-  whether they are solved at all. When `tau` changes by up to 0.0015, 89 to 91
+  whether they are solved at all. When `tau` changes by up to 0.0015, 88 to 91
   linear programs are solved, but not always the same ones. Of the quadratic
   programs, BOYD2 is this sensitive.
 - Of the 29 infeasible Netlib problems, 26 are recognized as infeasible and two,
   cplex1 and gran, as unbounded. The problem cplex2 reaches the iteration limit. The
-  C++ solver gives the same answers, except that gran reaches the limit.
+  C++ solver gives the same answers, except that gran reaches the limit. With a
+  slightly different `tau`, gosh and gran sometimes reach it here too.
 - Times were measured once and depend on the machine.
   [CONTRIBUTING.md](CONTRIBUTING.md#benchmarks) shows how to repeat them.
 
