@@ -80,23 +80,14 @@ pub enum KktForm {
 }
 
 /// Whether pivots are shifted during factorization (and solutions then refined).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Shift {
     None,
     Small,
 }
 
-impl Shift {
-    fn value(self) -> f64 {
-        match self {
-            Self::None => 0.,
-            Self::Small => 1e-8,
-        }
-    }
-}
-
 /// Whether [`Factored::solve`] checks and refines the residual of the solution.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SolveCheck {
     Unchecked,
     Checked,
@@ -106,8 +97,7 @@ pub(crate) enum SolveCheck {
 enum BlockStorage {
     /// Kept explicitly in the KKT matrix; `places` holds the positions of `B`.
     Kept { places: Vec<EntryPlace> },
-    /// Eliminated via Schur complement `Bᵀ C⁻¹ B`; `places` and `products` hold the
-    /// upper-triangular products `B_ri B_rj` (`i ≤ j`), row by row.
+    /// Eliminated via `Bᵀ C⁻¹ B`; `places` and `products` hold `B_ri B_rj` (`i ≤ j`).
     Eliminated {
         places: Vec<EntryPlace>,
         products: Vec<f64>,
@@ -118,8 +108,7 @@ enum BlockStorage {
 struct Block {
     /// Their place behind `Δx`. Eliminated ones come last.
     range: Range<usize>,
-    /// `δ` for `A` and `1/d` for `G`. Infinite for a row without limits, which has no
-    /// force.
+    /// `δ` for `A` and `1/d` for `G`. Infinite for a row without limits.
     compliance: Vec<f64>,
     storage: BlockStorage,
 }
@@ -314,7 +303,10 @@ impl KktSystem {
         for (c, d) in zip(&mut self.blocks.inequalities.compliance, d) {
             *c = 1. / d;
         }
-        self.shift = shift.value();
+        self.shift = match shift {
+            Shift::None => 0.,
+            Shift::Small => 1e-8,
+        };
 
         let mut matrix = self.factors.clear_values(deadline)?;
         for (&place, v) in zip(&self.hessian, problem.hessian.values()) {
@@ -542,7 +534,7 @@ impl Factored<'_> {
             let j = limit.row() - m;
             *dz = w * (limit.sign() * (beta[j] * x[j]) - *dz);
         }
-        let pairs = zip(zip(&r.s, &kkt.s), zip(&step.pd.z, &kkt.z_inverse));
+        let pairs = zip(zip(&r.s, &kkt.s), zip(&step.z, &kkt.z_inverse));
         for (ds, ((r, s), (dz, z_inverse))) in zip(&mut step.s, pairs) {
             *ds = (r - s * dz) * z_inverse;
         }

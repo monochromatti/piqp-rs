@@ -121,8 +121,6 @@ pub(crate) struct ValidatedSettings(Settings);
 
 impl std::ops::Deref for ValidatedSettings {
     type Target = Settings;
-
-    #[inline]
     fn deref(&self) -> &Settings {
         &self.0
     }
@@ -135,15 +133,12 @@ impl ValidatedSettings {
             && self.accurate(quality.dual)
             && (!self.check_duality_gap || quality.gap.size <= self.allowed_gap(quality))
     }
-
     pub fn accurate(&self, error: Violation) -> bool {
         error.size <= self.eps_abs + self.eps_rel * error.terms
     }
-
     pub fn allowed_gap(&self, quality: &Quality) -> f64 {
         self.eps_gap_abs + self.eps_gap_rel * quality.gap.terms
     }
-
     pub fn deadline(&self) -> Deadline {
         Deadline(self.deadline)
     }

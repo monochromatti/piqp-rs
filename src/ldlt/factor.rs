@@ -318,11 +318,7 @@ impl Run {
             }
             dense::scale(block, W, height);
         }
-        if regular {
-            Ok(())
-        } else {
-            Err(FactorError::Singular)
-        }
+        regular.then_some(()).ok_or(FactorError::Singular)
     }
 
     /// The same with buffered products, which are faster for many columns.
@@ -337,15 +333,10 @@ impl Run {
     ) -> Result<(), FactorError> {
         let Shape { width, length, .. } = self.shape;
         let height = width + length;
-        let mut regular = true;
         for start in self.starts() {
             let end = start.entries + width * height;
             let (block, later) = values[start.entries..].split_at_mut(width * height);
-            match dense::eliminate(block, width, height, shift, scaled, work, deadline) {
-                Ok(()) => {}
-                Err(FactorError::Singular) => regular = false,
-                Err(FactorError::TimeLimit) => return Err(FactorError::TimeLimit),
-            }
+            dense::eliminate(block, width, height, shift, scaled, work, deadline)?;
             let targets = &targets[start.rows..][..length];
             for (group, targets) in targets.chunks(TARGETS).enumerate() {
                 if length >= LONG && deadline.passed() {
@@ -361,11 +352,7 @@ impl Run {
             }
             dense::scale(block, width, height);
         }
-        if regular {
-            Ok(())
-        } else {
-            Err(FactorError::Singular)
-        }
+        Ok(())
     }
 
     /// Solves with `L` and subtracts the products with `M` from the later rows.

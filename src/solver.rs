@@ -20,7 +20,7 @@ mod start;
 
 use crate::kkt::{KktSystem, Shift, SolveCheck};
 use crate::ldlt::FactorError;
-use crate::scaled::{Point, PrimalDual, Quality, RowBuffers, ScaledProblem, Violation};
+use crate::scaled::{Point, Quality, RowBuffers, ScaledProblem, Violation};
 use crate::settings::ValidatedSettings;
 use crate::solution::check_guess;
 use crate::vector::{dot, longest_step};
@@ -44,34 +44,38 @@ enum Start {
     Warm,
 }
 
-/// Result of one [`Solver::iterate`] run.
-enum IterateOutcome {
-    Done(Status),
-    /// A warm-started solve failed numerically or stalled; retry from a cold start.
-    RetryCold,
-}
-
-/// A value paired between the two proximal terms: `dual` for the variables (`ρ`,
+/// A boolean paired between the two proximal terms: `dual` for the variables (`ρ`,
 /// delaying the dual equation) and `primal` for the multipliers (`δ`, delaying
 /// the primal equations).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DualPrimal<T> {
-    dual: T,
-    primal: T,
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DualPrimal {
+    dual: bool,
+    primal: bool,
 }
 
-impl<T: Copy> DualPrimal<T> {
-    fn both(value: T) -> Self {
-        Self {
-            dual: value,
-            primal: value,
-        }
+impl DualPrimal {
+    fn new(dual: bool, primal: bool) -> Self {
+        Self { dual, primal }
     }
+    fn both(v: bool) -> Self {
+        Self { dual: v, primal: v }
+    }
+}
 
-    fn map<U>(self, mut f: impl FnMut(T) -> U) -> DualPrimal<U> {
-        DualPrimal {
-            dual: f(self.dual),
-            primal: f(self.primal),
+/// State of one proximal term (`ρ` for variables or `δ` for multipliers).
+#[derive(Clone, Copy)]
+struct Proximal {
+    weight: f64,
+    centered: bool,
+    stalled: usize,
+}
+
+impl Proximal {
+    fn new(weight: f64) -> Self {
+        Self {
+            weight,
+            centered: false,
+            stalled: 0,
         }
     }
 }
@@ -112,9 +116,9 @@ pub struct Solver {
     /// The iterate `(x, y, z, s)`.
     point: Point,
     /// The proximal center `(ξ, λ, ν)`.
-    center: PrimalDual,
+    center: Point<()>,
     /// `(-gradient, b - A x, h - H x - s)`, without proximal terms.
-    residual: PrimalDual,
+    residual: Point<()>,
     /// The Newton equations and their solution. Work space between the steps.
     rhs: Point,
     step: Point,
@@ -127,14 +131,11 @@ pub struct Solver {
 #[derive(Clone, Copy)]
 struct State {
     iterations: usize,
-    /// `ρ` (`dual`) and `δ` (`primal`).
-    weights: DualPrimal<f64>,
+    /// Proximal terms for the variables (`ρ`) and the multipliers (`δ`).
+    dual: Proximal,
+    primal: Proximal,
     /// Smallest `ρ` and `δ` at present.
     floor: f64,
-    /// Whether each center is at the iterate.
-    centered: DualPrimal<bool>,
-    /// Steps in which each center stayed.
-    stalled: DualPrimal<usize>,
     /// Whether linear solves are refined.
     refine: bool,
     /// Inaccurate steps since the last one that reduced an error or `μ`.
@@ -146,13 +147,9 @@ impl State {
     fn new(settings: &ValidatedSettings, iterations: usize) -> Self {
         Self {
             iterations,
-            weights: DualPrimal {
-                dual: settings.rho_init,
-                primal: settings.delta_init,
-            },
+            dual: Proximal::new(settings.rho_init),
+            primal: Proximal::new(settings.delta_init),
             floor: settings.reg_min,
-            centered: DualPrimal::both(false),
-            stalled: DualPrimal::both(0),
             refine: settings.always_refine,
             idle: 0,
             quality: Quality::default(),
@@ -170,26 +167,16 @@ impl State {
     /// Updates the penalties, Algorithm 2: weakens the terms in step with `μ`, by less
     /// if their equation makes no progress, and not at all if that would move the
     /// iterate far from the center.
-    fn weaken(&mut self, progress: DualPrimal<bool>, near: DualPrimal<bool>, mu_before: f64) {
+    fn weaken(&mut self, progress: DualPrimal, near: DualPrimal, mu_before: f64) {
         // Without limits, `μ` is zero.
         let decrease = if mu_before > 0. {
             ((mu_before - self.quality.mu) / mu_before).max(0.)
         } else {
             0.9
         };
-        for (weight, stalled, progress, near) in [
-            (
-                &mut self.weights.dual,
-                &mut self.stalled.dual,
-                progress.dual,
-                near.dual,
-            ),
-            (
-                &mut self.weights.primal,
-                &mut self.stalled.primal,
-                progress.primal,
-                near.primal,
-            ),
+        for (term, progress, near) in [
+            (&mut self.dual, progress.dual, near.dual),
+            (&mut self.primal, progress.primal, near.primal),
         ] {
             let share = if progress {
                 1.
@@ -198,8 +185,8 @@ impl State {
             } else {
                 0.
             };
-            *weight = ((1. - share * decrease) * *weight).max(self.floor);
-            *stalled += usize::from(!progress);
+            term.weight = ((1. - share * decrease) * term.weight).max(self.floor);
+            term.stalled += usize::from(!progress);
         }
     }
 
@@ -213,29 +200,31 @@ impl State {
         }
         if self.idle >= IDLE_STEPS && self.floor < usual_floor {
             self.floor = usual_floor;
-            self.stalled = DualPrimal::both(0);
+            self.dual.stalled = 0;
+            self.primal.stalled = 0;
             self.idle = 0;
         }
     }
 
     /// Whether a center stays although its term is as weak as allowed.
     fn stalled(&self) -> bool {
-        (self.stalled.dual > STALLED_STEPS && self.weights.dual == self.floor)
-            || (self.stalled.primal > STALLED_STEPS && self.weights.primal == self.floor)
+        [self.dual, self.primal]
+            .iter()
+            .any(|p| p.stalled > STALLED_STEPS && p.weight == self.floor)
     }
 
     fn info(&self) -> Info {
-        let quality = &self.quality;
+        let q = &self.quality;
         Info {
             iterations: self.iterations,
-            primal_objective: quality.primal_objective,
-            dual_objective: quality.dual_objective,
-            duality_gap: quality.gap.size,
-            primal_residual: quality.primal.size,
-            dual_residual: quality.dual.size,
-            mu: quality.mu,
-            rho: self.weights.dual,
-            delta: self.weights.primal,
+            primal_objective: q.primal_objective,
+            dual_objective: q.dual_objective,
+            duality_gap: q.gap.size,
+            primal_residual: q.primal.size,
+            dual_residual: q.dual.size,
+            mu: q.mu,
+            rho: self.dual.weight,
+            delta: self.primal.weight,
         }
     }
 }
@@ -267,7 +256,8 @@ impl Solver {
         deadline.check()?;
         // A clone would not keep the memory reserved for more limits.
         let point = || Point::new(&scaled);
-        let pd = || PrimalDual::new(&scaled);
+        let pd = || Point::without_slacks(&scaled);
+        let rows = scaled.m + scaled.n;
         Ok(Self {
             settings,
             kkt,
@@ -277,7 +267,10 @@ impl Solver {
             residual: pd(),
             rhs: point(),
             step: point(),
-            rows: RowBuffers::new(scaled.m + scaled.n),
+            rows: RowBuffers {
+                net: vec![0.; rows],
+                values: vec![0.; rows],
+            },
             state: State::new(&settings, 0),
             problem: scaled,
         })
@@ -380,48 +373,41 @@ impl Solver {
     /// to grow again. The cold start keeps all pairs away from zero for longer.
     fn run(&mut self, start: Start) -> &Solution {
         self.state = State::new(&self.settings, 0);
-        let status = match start {
-            Start::Warm => {
-                self.warm_start();
-                match self.iterate(Start::Warm) {
-                    IterateOutcome::Done(status) => status,
-                    IterateOutcome::RetryCold => self.run_cold(),
+        let warm_status = (start == Start::Warm).then(|| {
+            self.warm_start();
+            self.iterate(Start::Warm)
+        });
+        let status = warm_status.flatten().unwrap_or_else(|| {
+            self.state = State::new(&self.settings, self.state.iterations);
+            match self.cold_start() {
+                Ok(()) => self
+                    .iterate(Start::Cold)
+                    .unwrap_or(Status::NumericalFailure),
+                Err(error) => {
+                    self.evaluate();
+                    error.into()
                 }
             }
-            Start::Cold => self.run_cold(),
-        };
+        });
         self.problem.store(&self.point, &mut self.solution);
         self.solution.status = status;
         self.solution.info = self.state.info();
         &self.solution
     }
 
-    fn run_cold(&mut self) -> Status {
-        self.state = State::new(&self.settings, self.state.iterations);
-        match self.cold_start() {
-            Ok(()) => match self.iterate(Start::Cold) {
-                IterateOutcome::Done(status) => status,
-                IterateOutcome::RetryCold => Status::NumericalFailure,
-            },
-            Err(error) => {
-                self.evaluate();
-                error.into()
-            }
-        }
-    }
-
-    /// Algorithm 1 of the paper, from the starting point in `point`.
-    fn iterate(&mut self, start: Start) -> IterateOutcome {
+    /// Algorithm 1 of the paper, from the starting point in `point`. Returns `None`
+    /// when a warm start fails numerically or gets stuck and should retry cold.
+    fn iterate(&mut self, start: Start) -> Option<Status> {
         let settings = self.settings;
         self.recenter(DualPrimal::both(true));
         self.evaluate();
         let mut now = self.state.quality;
         if settings.accepts(&now) {
-            return IterateOutcome::Done(Status::Solved);
+            return Some(Status::Solved);
         }
         for step in 1..=settings.max_iter - self.state.iterations {
             if settings.deadline().passed() {
-                return IterateOutcome::Done(Status::TimeLimit);
+                return Some(Status::TimeLimit);
             }
             self.state.iterations += 1;
             // Keeps divisions by `z` safe. The place matters: the raised products count
@@ -434,50 +420,46 @@ impl Solver {
             if near == DualPrimal::both(true) && self.state.stalled() {
                 // Give up some stability of the factorization.
                 self.state.floor = settings.reg_min_stalled;
-                self.state.stalled = DualPrimal::both(0);
+                self.state.dual.stalled = 0;
+                self.state.primal.stalled = 0;
             }
             if let Err(error) = self.retry_factorized(|solver| solver.newton_step(mu)) {
                 self.state.iterations -= 1;
                 return match (start, error) {
-                    (Start::Warm, FactorError::Singular) => IterateOutcome::RetryCold,
-                    (_, error) => IterateOutcome::Done(error.into()),
+                    (Start::Warm, FactorError::Singular) => None,
+                    (_, error) => Some(error.into()),
                 };
             }
             self.move_point();
             self.evaluate();
             let last = replace(&mut now, self.state.quality);
             if settings.accepts(&now) {
-                return IterateOutcome::Done(Status::Solved);
+                return Some(Status::Solved);
             }
             let fell = |now: Violation, last: Violation| now.size < PROGRESS * last.size;
-            let fell = DualPrimal {
-                dual: fell(now.dual, last.dual),
-                primal: fell(now.primal, last.primal),
-            };
+            let fell = DualPrimal::new(fell(now.dual, last.dual), fell(now.primal, last.primal));
             if let Some(status) = self.prove_unsolvable(fell) {
-                return IterateOutcome::Done(status);
+                return Some(status);
             }
             if start == Start::Warm
                 && self.stuck(&last)
                 && self.state.iterations < settings.max_iter
             {
-                return IterateOutcome::RetryCold;
+                return None;
             }
 
-            let accurate = DualPrimal {
-                dual: settings.accurate(now.dual),
-                primal: settings.accurate(now.primal),
-            };
-            let weakest = self.state.weights.map(|v| v == settings.reg_min_stalled);
-            let progress = DualPrimal {
-                dual: fell.dual || accurate.dual || weakest.dual,
-                primal: fell.primal || accurate.primal || weakest.primal,
-            };
-            let near = near.map(|near| near || step < 5);
+            let progress = DualPrimal::new(
+                fell.dual
+                    || settings.accurate(now.dual)
+                    || self.state.dual.weight == settings.reg_min_stalled,
+                fell.primal
+                    || settings.accurate(now.primal)
+                    || self.state.primal.weight == settings.reg_min_stalled,
+            );
+            let near = DualPrimal::new(near.dual || step < 5, near.primal || step < 5);
             let moved = fell.dual || fell.primal || now.mu < PROGRESS * mu;
-            let accurate_step = self.kkt.is_accurate();
             self.state
-                .leave_standstill(moved, accurate_step, settings.reg_min);
+                .leave_standstill(moved, self.kkt.is_accurate(), settings.reg_min);
             self.state.weaken(progress, near, mu);
             self.recenter(progress);
             if progress != DualPrimal::both(true) {
@@ -486,13 +468,13 @@ impl Solver {
                 self.set_proximal_residual();
                 let dual = self.problem.dual_norm(&self.rhs.x);
                 let primal = self.problem.primal_norm(&self.rhs.y, &self.rhs.z);
-                self.recenter(DualPrimal {
-                    dual: dual < 0.1 * now.dual.size,
-                    primal: primal < 0.1 * now.primal.size,
-                });
+                self.recenter(DualPrimal::new(
+                    dual < 0.1 * now.dual.size,
+                    primal < 0.1 * now.primal.size,
+                ));
             }
         }
-        IterateOutcome::Done(Status::MaxIterations)
+        Some(Status::MaxIterations)
     }
 
     /// Tests whether the way from the center proves that there is no solution. If
@@ -500,30 +482,22 @@ impl Solver {
     ///
     /// Iterates also move far while they converge, so the error that such a problem
     /// cannot reduce must have stalled.
-    fn prove_unsolvable(&mut self, fell: DualPrimal<bool>) -> Option<Status> {
+    fn prove_unsolvable(&mut self, fell: DualPrimal) -> Option<Status> {
         if fell.dual && fell.primal {
             return None;
         }
-        let settings = &self.settings;
+        let s = &self.settings;
         let (problem, point) = (&self.problem, &mut self.point);
-        let (direction, proof, rows) = (&mut self.step.pd, &mut self.rhs.pd, &mut self.rows.net);
-        direction.set_difference(point, &self.center);
+        let (dir, proof, rows) = (&mut self.step, &mut self.rhs, &mut self.rows.net);
+        dir.set_difference(point, &self.center);
         if !fell.primal
-            && problem.proves_infeasible(
-                direction,
-                &point.x,
-                settings.eps_primal_infeasible,
-                proof,
-                rows,
-            )
+            && problem.proves_infeasible(dir, &point.x, s.eps_primal_infeasible, proof, rows)
         {
             point.y.copy_from_slice(&proof.y);
             point.z.copy_from_slice(&proof.z);
             return Some(Status::PrimalInfeasible);
         }
-        if !fell.dual
-            && problem.proves_unbounded(&direction.x, settings.eps_dual_infeasible, proof, rows)
-        {
+        if !fell.dual && problem.proves_unbounded(&dir.x, s.eps_dual_infeasible, proof, rows) {
             point.x.copy_from_slice(&proof.x);
             return Some(Status::DualInfeasible);
         }
@@ -557,7 +531,8 @@ impl Solver {
                 return Err(FactorError::TimeLimit);
             }
             if self.state.refine {
-                self.state.weights = self.state.weights.map(|weight| 100. * weight);
+                self.state.dual.weight *= 100.;
+                self.state.primal.weight *= 100.;
                 self.state.floor = (10. * self.state.floor).min(self.settings.eps_abs);
             }
             self.state.refine = true;
@@ -582,8 +557,8 @@ impl Solver {
         let mut factored = kkt.factorize(
             problem,
             point,
-            state.weights.dual,
-            state.weights.primal,
+            state.dual.weight,
+            state.primal.weight,
             state.shift(),
             settings.deadline(),
         )?;
@@ -616,33 +591,12 @@ impl Solver {
 
     /// `rhs = residual` plus the forces `-ρ (x - ξ)`, `δ (y - λ)` and `δ (z - ν)`.
     fn set_proximal_residual(&mut self) {
-        let (weights, centered) = (self.state.weights, self.state.centered);
-        let (out, r, v, center) = (&mut self.rhs.pd, &self.residual, &self.point, &self.center);
+        let (d, p) = (self.state.dual, self.state.primal);
+        let (out, r, v, c) = (&mut self.rhs, &self.residual, &self.point, &self.center);
         let blocks = [
-            (
-                &mut out.x,
-                &r.x,
-                -weights.dual,
-                &v.x,
-                &center.x,
-                centered.dual,
-            ),
-            (
-                &mut out.y,
-                &r.y,
-                weights.primal,
-                &v.y,
-                &center.y,
-                centered.primal,
-            ),
-            (
-                &mut out.z,
-                &r.z,
-                weights.primal,
-                &v.z,
-                &center.z,
-                centered.primal,
-            ),
+            (&mut out.x, &r.x, -d.weight, &v.x, &c.x, d.centered),
+            (&mut out.y, &r.y, p.weight, &v.y, &c.y, p.centered),
+            (&mut out.z, &r.z, p.weight, &v.z, &c.z, p.centered),
         ];
         for (out, r, weight, v, center, centered) in blocks {
             if centered {
@@ -660,12 +614,13 @@ impl Solver {
         let (point, step, tau) = (&mut self.point, &self.step, self.settings.tau);
         let primal = longest_step(&point.s, &step.s, tau);
         let dual = longest_step(&point.z, &step.z, tau);
-        self.state.centered = DualPrimal::both(false);
+        self.state.dual.centered = false;
+        self.state.primal.centered = false;
         let blocks = [
-            (&mut point.pd.x, &step.x, primal),
+            (&mut point.x, &step.x, primal),
             (&mut point.s, &step.s, primal),
-            (&mut point.pd.y, &step.y, dual),
-            (&mut point.pd.z, &step.z, dual),
+            (&mut point.y, &step.y, dual),
+            (&mut point.z, &step.z, dual),
         ];
         for (v, step, length) in blocks {
             for (v, dv) in zip(v, step) {
@@ -682,7 +637,7 @@ impl Solver {
     }
 
     /// Moves the center of the variables or of the multipliers to the iterate.
-    fn recenter(&mut self, which: DualPrimal<bool>) {
+    fn recenter(&mut self, which: DualPrimal) {
         let (point, center) = (&self.point, &mut self.center);
         if which.dual {
             center.x.copy_from_slice(&point.x);
@@ -691,22 +646,22 @@ impl Solver {
             center.y.copy_from_slice(&point.y);
             center.z.copy_from_slice(&point.z);
         }
-        self.state.centered.dual |= which.dual;
-        self.state.centered.primal |= which.primal;
+        self.state.dual.centered |= which.dual;
+        self.state.primal.centered |= which.primal;
     }
 
     /// Whether `ρ |x - ξ|` and `δ |(y - λ, z - ν)|` are small.
-    fn near_center(&mut self) -> DualPrimal<bool> {
-        if self.state.centered == DualPrimal::both(true) {
+    fn near_center(&mut self) -> DualPrimal {
+        if self.state.dual.centered && self.state.primal.centered {
             return DualPrimal::both(true);
         }
-        let (weights, way) = (self.state.weights, &mut self.rhs.pd);
+        let way = &mut self.rhs;
         way.set_difference(&self.point, &self.center);
         let x = self.problem.x_norm(&way.x);
         let y = self.problem.multiplier_norm(&way.y, &way.z);
-        DualPrimal {
-            dual: weights.dual * x < FAR_FROM_CENTER,
-            primal: weights.primal * y < FAR_FROM_CENTER,
-        }
+        DualPrimal::new(
+            self.state.dual.weight * x < FAR_FROM_CENTER,
+            self.state.primal.weight * y < FAR_FROM_CENTER,
+        )
     }
 }

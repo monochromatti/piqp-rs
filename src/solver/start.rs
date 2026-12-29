@@ -20,7 +20,7 @@
 use super::Solver;
 use crate::kkt::SolveCheck;
 use crate::ldlt::FactorError;
-use crate::scaled::PrimalDual;
+use crate::scaled::Point;
 use crate::vector::largest;
 use std::iter::zip;
 
@@ -48,9 +48,9 @@ impl Solver {
         self.rhs.z.copy_from_slice(&self.problem.h);
         self.rhs.s.fill(0.);
         self.solve_rhs()?;
-        self.point.x.copy_from_slice(&self.step.x);
-        self.point.y.copy_from_slice(&self.step.y);
-        let (s, z) = (&self.step.s, &self.step.z);
+        let Point { x, y, z, s } = &self.step;
+        self.point.x.copy_from_slice(x);
+        self.point.y.copy_from_slice(y);
         let shift = |values: &[f64]| values.iter().fold(0f64, |shift, v| shift.max(-v));
         let (shift_s, shift_z) = (shift(s), shift(z));
         let sum: f64 = zip(s, z).map(|(s, z)| (s + shift_s) * (z + shift_z)).sum();
@@ -68,7 +68,7 @@ impl Solver {
         self.set_slacks();
         self.map_pairs(0.);
         self.evaluate();
-        let PrimalDual { x, y, z } = &self.residual;
+        let Point { x, y, z, .. } = &self.residual;
         let error = largest(&[x, y, z].map(|r| largest(r)));
         self.map_pairs((WARM_PRODUCT * error).max(SMALLEST_PRODUCT));
     }
@@ -103,8 +103,8 @@ impl Solver {
             let mut factored = s.kkt.factorize(
                 &s.problem,
                 &s.point,
-                s.state.weights.dual,
-                s.state.weights.primal,
+                s.state.dual.weight,
+                s.state.primal.weight,
                 s.state.shift(),
                 s.settings.deadline(),
             )?;
@@ -114,17 +114,17 @@ impl Solver {
 
     /// `s = h - H x`, which may be negative.
     fn set_slacks(&mut self) {
-        let (problem, point) = (&self.problem, &mut self.point);
+        let (problem, Point { x, s, .. }) = (&self.problem, &mut self.point);
         let rows = &mut self.rows.values;
-        problem.set_row_values(&point.pd.x, rows);
-        for (s, (h, value)) in zip(&mut point.s, zip(&problem.h, problem.limit_values(rows))) {
+        problem.set_row_values(x, rows);
+        for (s, (h, value)) in zip(s, zip(&problem.h, problem.limit_values(rows))) {
             *s = h - value;
         }
     }
 
     /// Applies the map to every pair.
     fn map_pairs(&mut self, mu: f64) {
-        for (s, z) in zip(&mut self.point.s, &mut self.point.pd.z) {
+        for (s, z) in zip(&mut self.point.s, &mut self.point.z) {
             (*s, *z) = pair(*s - *z, mu);
         }
     }

@@ -96,11 +96,7 @@ pub(super) fn eliminate(
         }
         regular &= eliminate_panel(block, height, shift, start, end);
     }
-    if regular {
-        Ok(())
-    } else {
-        Err(FactorError::Singular)
-    }
+    regular.then_some(()).ok_or(FactorError::Singular)
 }
 
 /// Eliminates the columns from `start` to `end`, which the earlier ones have changed.

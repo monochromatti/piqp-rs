@@ -29,30 +29,19 @@ use crate::vector::{dot, larger, largest, largest_product, multiply, subtract};
 use crate::{CscMatrix, Error, Problem, Solution};
 pub(crate) use optimality::{Quality, Violation};
 use std::iter::zip;
-use std::ops::{Deref, DerefMut};
 
 /// Whether a finite limit is a lower (`-1`) or upper (`+1`) bound.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
-pub(crate) struct Sign(f32);
+struct Sign(f32);
 
 impl Sign {
-    pub const LOWER: Self = Self(-1.);
-    pub const UPPER: Self = Self(1.);
-
-    #[inline(always)]
-    pub fn as_f64(self) -> f64 {
-        f64::from(self.0)
-    }
-
-    #[inline(always)]
-    pub fn is_upper(self) -> bool {
-        self.0 > 0.
-    }
+    const LOWER: Self = Self(-1.);
+    const UPPER: Self = Self(1.);
 }
 
 /// Which kind of constraint a [`Limit`] belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(crate) enum LimitTarget {
     Inequality(usize),
     Variable(usize),
@@ -67,22 +56,15 @@ pub(crate) struct Limit {
 }
 
 impl Limit {
-    #[inline(always)]
     pub fn row(&self) -> usize {
         self.row as usize
     }
-
-    #[inline(always)]
     pub fn sign(&self) -> f64 {
-        self.sign.as_f64()
+        f64::from(self.sign.0)
     }
-
-    #[inline(always)]
     pub fn is_upper(&self) -> bool {
-        self.sign.is_upper()
+        self.sign.0 > 0.
     }
-
-    #[inline(always)]
     pub fn target(&self, m: usize) -> LimitTarget {
         match self.row().checked_sub(m) {
             None => LimitTarget::Inequality(self.row()),
@@ -91,99 +73,68 @@ impl Limit {
     }
 }
 
-/// Primal variables and multipliers `(x, y, z)` without slacks: a proximal center
-/// or a residual.
+/// Variables and multipliers `(x, y, z)`, paired with slacks `s` when `S = Vec<f64>`
+/// or slackless (`S = ()`) for a proximal center or residual.
 #[derive(Clone, Debug)]
-pub(crate) struct PrimalDual {
+pub(crate) struct Point<S = Vec<f64>> {
     pub x: Vec<f64>,
     pub y: Vec<f64>,
     /// One entry for each finite limit.
     pub z: Vec<f64>,
+    pub s: S,
 }
 
-impl PrimalDual {
-    pub fn new(problem: &ScaledProblem) -> Self {
-        let mut pd = Self {
+impl Point<()> {
+    pub fn without_slacks(problem: &ScaledProblem) -> Self {
+        let mut point = Self {
             x: vec![0.; problem.n],
             y: vec![0.; problem.p],
             z: Vec::with_capacity(2 * problem.f.len()),
+            s: (),
         };
-        pd.resize(problem);
-        pd
+        point.resize(problem);
+        point
     }
-
-    /// Follows a change in the number of finite limits.
     pub fn resize(&mut self, problem: &ScaledProblem) {
         self.z.resize(problem.limits.len(), 0.);
-    }
-
-    /// Becomes `a - b`.
-    pub fn set_difference(&mut self, a: &Self, b: &Self) {
-        subtract(&mut self.x, &a.x, &b.x);
-        subtract(&mut self.y, &a.y, &b.y);
-        subtract(&mut self.z, &a.z, &b.z);
-    }
-}
-
-/// An iterate, Newton right-hand side, or Newton step `(x, y, z, s)`.
-#[derive(Clone, Debug)]
-pub(crate) struct Point {
-    pub pd: PrimalDual,
-    pub s: Vec<f64>,
-}
-
-impl Deref for Point {
-    type Target = PrimalDual;
-
-    #[inline(always)]
-    fn deref(&self) -> &PrimalDual {
-        &self.pd
-    }
-}
-
-impl DerefMut for Point {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut PrimalDual {
-        &mut self.pd
     }
 }
 
 impl Point {
     pub fn new(problem: &ScaledProblem) -> Self {
+        let limits = 2 * problem.f.len();
         let mut point = Self {
-            pd: PrimalDual::new(problem),
-            s: Vec::with_capacity(2 * problem.f.len()),
+            x: vec![0.; problem.n],
+            y: vec![0.; problem.p],
+            z: Vec::with_capacity(limits),
+            s: Vec::with_capacity(limits),
         };
         point.resize(problem);
         point
     }
-
-    /// Follows a change in the number of finite limits.
     pub fn resize(&mut self, problem: &ScaledProblem) {
-        self.pd.resize(problem);
+        self.z.resize(problem.limits.len(), 0.);
         self.s.resize(problem.limits.len(), 0.);
     }
-
     /// The mean product `μ = sᵀ z / m`, which is zero without limits.
     pub fn mean_product(&self) -> f64 {
         dot(&self.s, &self.z) / self.s.len().max(1) as f64
     }
 }
 
+impl<S> Point<S> {
+    /// Becomes `a - b`, except for the slacks.
+    pub fn set_difference<A, B>(&mut self, a: &Point<A>, b: &Point<B>) {
+        subtract(&mut self.x, &a.x, &b.x);
+        subtract(&mut self.y, &a.y, &b.y);
+        subtract(&mut self.z, &a.z, &b.z);
+    }
+}
+
 /// Scratch buffers with one entry for each row of `G` and each variable.
-#[derive(Clone, Debug)]
 pub(crate) struct RowBuffers {
     pub net: Vec<f64>,
     pub values: Vec<f64>,
-}
-
-impl RowBuffers {
-    pub fn new(rows: usize) -> Self {
-        Self {
-            net: vec![0.; rows],
-            values: vec![0.; rows],
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -352,7 +303,7 @@ impl ScaledProblem {
                         row: row as u32,
                         sign,
                     });
-                    self.h.push(sign.as_f64() * value * f);
+                    self.h.push(f64::from(sign.0) * value * f);
                     self.limit_f.push(*f);
                     self.limit_f_inverse.push(inverse);
                 }
@@ -480,7 +431,7 @@ impl ScaledProblem {
 
     /// Reads a guess, except for the slacks. Negative multipliers of limits count as
     /// zero.
-    pub fn load(&self, guess: &Solution, out: &mut PrimalDual) {
+    pub fn load<S>(&self, guess: &Solution, out: &mut Point<S>) {
         self.load_x(&guess.x, out);
         for (out, (y, e)) in zip(&mut out.y, zip(&guess.y, &self.e)) {
             *out = y * self.gamma / e;
@@ -497,14 +448,14 @@ impl ScaledProblem {
     }
 
     /// Reads the variables of a guess.
-    pub fn load_x(&self, x: &[f64], out: &mut PrimalDual) {
+    pub fn load_x<S>(&self, x: &[f64], out: &mut Point<S>) {
         for (out, (x, d)) in zip(&mut out.x, zip(x, &self.d)) {
             *out = x / d;
         }
     }
 
     /// Writes a point as a solution.
-    pub fn store(&self, point: &PrimalDual, out: &mut Solution) {
+    pub fn store<S>(&self, point: &Point<S>, out: &mut Solution) {
         for (out, (x, d)) in zip(&mut out.x, zip(&point.x, &self.d)) {
             *out = x * d;
         }

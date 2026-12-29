@@ -1,6 +1,6 @@
 //! The conditions of a solution, and the proofs that there is none.
 
-use super::{LimitTarget, Point, PrimalDual, RowBuffers, ScaledProblem};
+use super::{LimitTarget, Point, RowBuffers, ScaledProblem};
 use crate::vector::{dot, largest};
 use std::iter::zip;
 
@@ -32,7 +32,7 @@ const PROOF_MARGIN: f64 = 10.;
 
 impl ScaledProblem {
     /// Sets `r_x = -(P x + c)` and `r_y = b - A x`, the residuals without multipliers.
-    pub fn evaluate_x(&self, x: &[f64], r: &mut PrimalDual) {
+    pub fn evaluate_x<S>(&self, x: &[f64], r: &mut Point<S>) {
         r.x.copy_from_slice(&self.c);
         self.hessian.add_symmetric_mul(1., x, &mut r.x);
         r.x.iter_mut().for_each(|r| *r = -*r);
@@ -45,7 +45,7 @@ impl ScaledProblem {
     pub fn evaluate(
         &self,
         v: &Point,
-        r: &mut PrimalDual,
+        r: &mut Point<()>,
         forces: &mut [f64],
         rows: &mut RowBuffers,
     ) -> Quality {
@@ -125,15 +125,15 @@ impl ScaledProblem {
     /// that is close enough to zero satisfies the constraints. That region must
     /// contain the given `x` by a wide margin, or a small `r` proves nothing.
     /// Overwrites `rows`, which has one entry for each row.
-    pub fn proves_infeasible(
+    pub fn proves_infeasible<A, B>(
         &self,
-        direction: &PrimalDual,
+        direction: &Point<A>,
         x: &[f64],
         tolerance: f64,
-        proof: &mut PrimalDual,
+        proof: &mut Point<B>,
         rows: &mut [f64],
     ) -> bool {
-        let PrimalDual { x: r, y, z } = proof;
+        let Point { x: r, y, z, .. } = proof;
         y.copy_from_slice(&direction.y);
         for (z, dz) in zip(&mut *z, &direction.z) {
             *z = dz.max(0.);
@@ -172,11 +172,11 @@ impl ScaledProblem {
     /// Whether `x` is a direction of endless descent: `cᵀ x < 0`, `P x = 0`, `A x = 0`
     /// and `H x ≤ 0`. If so, `proof` holds it, with a largest entry of one. Overwrites
     /// `rows`, which has one entry for each row.
-    pub fn proves_unbounded(
+    pub fn proves_unbounded<S>(
         &self,
         x: &[f64],
         tolerance: f64,
-        proof: &mut PrimalDual,
+        proof: &mut Point<S>,
         rows: &mut [f64],
     ) -> bool {
         let size = self.x_norm(x);
@@ -184,7 +184,7 @@ impl ScaledProblem {
         if dot(&self.c, x) / self.gamma >= -error {
             return false;
         }
-        let PrimalDual { x: px, y: ax, .. } = proof;
+        let Point { x: px, y: ax, .. } = proof;
         px.fill(0.);
         self.hessian.add_symmetric_mul(1., x, px);
         ax.fill(0.);
