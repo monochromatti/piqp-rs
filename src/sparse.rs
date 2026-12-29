@@ -1,6 +1,7 @@
 //! Compressed sparse column matrices, and the products and norms the solver needs.
 
 use crate::Error;
+use crate::vector::larger;
 use std::iter::zip;
 use std::ops::Range;
 
@@ -110,6 +111,8 @@ impl CscMatrix {
     /// The entries on and above the diagonal.
     pub(crate) fn upper_triangle(&self) -> Self {
         let mut out = Self::zeros(self.nrows, self.ncols);
+        out.row_idx.reserve(self.nnz());
+        out.values.reserve(self.nnz());
         for j in 0..self.ncols {
             for (i, v) in self.column(j).take_while(|&(i, _)| i <= j) {
                 out.row_idx.push(i);
@@ -289,13 +292,14 @@ impl CscMatrix {
         row_norms: &mut [f64],
         col_norms: &mut [f64],
     ) {
-        for (j, (cj, norm)) in zip(cols, col_norms).enumerate() {
-            *norm = 0.;
+        for (j, (cj, col_norm)) in zip(cols, col_norms).enumerate() {
+            let mut norm = 0.;
             for (i, v) in self.column(j) {
                 let size = (v * rows[i] * cj).abs();
-                row_norms[i] = row_norms[i].max(size);
-                *norm = norm.max(size);
+                row_norms[i] = larger(row_norms[i], size);
+                norm = larger(norm, size);
             }
+            *col_norm = norm;
         }
     }
 }

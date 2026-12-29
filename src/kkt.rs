@@ -149,14 +149,17 @@ impl KktSystem {
             KktForm::CondenseAll => (0..p, p..p + m, 0),
         };
         // The terms of the matrix: `P`, both blocks and the diagonal.
-        let hessian = problem.hessian.entries().map(|(i, j, _)| (i, j));
-        let mut terms: Vec<_> = hessian.collect();
+        let entries = [&problem.hessian, &problem.at, &problem.gt].map(CscMatrix::nnz);
+        let mut terms = Vec::with_capacity(entries.iter().sum::<usize>() + n + kept);
+        let hessian = problem.hessian.entries();
+        hessian.for_each(|(i, j, _)| terms.push((i, j)));
         let mut ends = [0; 2];
         for (end, (range, rows)) in zip(&mut ends, [(&y, &problem.at), (&force, &problem.gt)]) {
             if range.end > kept {
                 for_each_product(rows, |i, j, _| terms.push((i, j)));
             } else {
-                terms.extend(rows.entries().map(|(j, r, _)| (j, n + range.start + r)));
+                let entries = rows.entries();
+                entries.for_each(|(j, r, _)| terms.push((j, n + range.start + r)));
             }
             *end = terms.len();
         }

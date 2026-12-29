@@ -32,7 +32,7 @@ pub(crate) fn dot(a: &[f64], b: &[f64]) -> f64 {
 
 /// The larger number. NaN if one is NaN.
 #[inline(always)]
-fn larger(max: f64, v: f64) -> f64 {
+pub(crate) fn larger(max: f64, v: f64) -> f64 {
     if (v > max) | v.is_nan() { v } else { max }
 }
 

@@ -67,7 +67,9 @@ pub(super) fn elimination_order(upper: &CscMatrix) -> Result<Vec<u32>, Error> {
     // The others keep their sequence in the smaller graph.
     let nodes: Vec<usize> = nodes.into_iter().filter(|&j| stays[j]).collect();
     let mut rank = vec![0; n];
-    let (mut col_ptr, mut row_idx, mut column) = (vec![0], Vec::new(), Vec::new());
+    let mut col_ptr = Vec::with_capacity(nodes.len() + 1);
+    col_ptr.push(0);
+    let (mut row_idx, mut column) = (Vec::with_capacity(upper.nnz()), Vec::new());
     for (k, &j) in nodes.iter().enumerate() {
         rank[j] = k as u32;
         column.clear();
@@ -94,7 +96,9 @@ fn leaves(upper: &CscMatrix) -> Vec<u32> {
         }
     }
     let is_leaf = |&j: &u32| neighbours[j as usize].0 <= 1;
-    let mut leaves: Vec<u32> = (0..upper.ncols() as u32).filter(is_leaf).collect();
+    // The caller adds the other nodes.
+    let mut leaves = Vec::with_capacity(upper.ncols());
+    leaves.extend((0..upper.ncols() as u32).filter(is_leaf));
     let mut k = 0;
     while k < leaves.len() {
         let j = leaves[k];

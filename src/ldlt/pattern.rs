@@ -15,7 +15,6 @@
 
 use crate::sparse::{CscMatrix, sorted_by_key};
 use std::iter::zip;
-use std::ops::Range;
 
 /// Blocks in the order of elimination.
 ///
@@ -79,9 +78,25 @@ impl Pattern {
     /// order of elimination.
     pub fn new(upper: &CscMatrix, order: &[u32]) -> Self {
         let n = order.len();
-        let rank = inverse(order);
-        let parent = elimination_tree(&Neighbours::before(upper, &rank), n);
-        let count = count_entries(upper, &rank, &parent);
+        let mut edges = Vec::with_capacity(upper.nnz());
+        let entries = upper.entries().filter(|(i, j, _)| i != j);
+        entries.for_each(|(i, j, _)| edges.push([i as u32, j as u32]));
+        renumber(&mut edges, &inverse(order));
+        let before = Neighbours::new(n, edges.iter().map(|&[low, high]| [high, low]));
+        let parent = elimination_tree(&before, n);
+
+        // In postorder, each subtree is the range that ends with its root. This does not
+        // change the entries of `L`.
+        let place = postorder(&parent);
+        renumber(&mut edges, &place);
+        let after = Neighbours::new(n, edges.iter().copied());
+        let (mut order, old) = (order.to_vec(), order);
+        let (mut parent, old_parent) = (vec![None; n], parent);
+        for (&new, (&node, p)) in zip(&place, zip(old, old_parent)) {
+            order[new as usize] = node;
+            parent[new as usize] = p.map(|p| place[p] as usize);
+        }
+        let count = count_entries(&after, &parent);
 
         // Parents come after their children, so a child is complete when it joins.
         let draft = |(parent, count): (&Option<usize>, &usize)| Draft {
@@ -117,10 +132,8 @@ impl Pattern {
         }
 
         // Sort the blocks, and with them their columns.
-        let kept: Vec<usize> = (0..n).filter(|&c| top[c] == c).collect();
-        let sorted = sorted_by_key(kept.into_iter(), n + 1, |c| drafts[c].length);
-        let sorted = sorted_by_key(sorted.into_iter(), n + 1, |c| drafts[c].width);
-        let sorted = sorted_by_key(sorted.into_iter(), n + 1, |c| height[c]);
+        let mut sorted: Vec<usize> = (0..n).filter(|&c| top[c] == c).collect();
+        sorted.sort_by_key(|&c| (height[c], drafts[c].width, drafts[c].length));
         let mut place = vec![0; n];
         for (new, &c) in sorted.iter().enumerate() {
             place[c] = new;
@@ -135,20 +148,23 @@ impl Pattern {
         let mut pattern = Self {
             order: columns.iter().map(|&j| order[j]).collect(),
             blocks: sorted.iter().map(shape).collect(),
-            rows: Vec::new(),
+            rows: Vec::with_capacity(sorted.iter().map(|&c| drafts[c].length).sum()),
         };
         let parents: Vec<_> = sorted
             .iter()
             .map(|&c| drafts[c].parent.map(|p| place[top[p]]))
             .collect();
-        pattern.find_rows(upper, &parents);
+        pattern.find_rows(&after, &columns, &parents);
         pattern
     }
 
     /// The rows of a block are those of its columns in the matrix and those of its
-    /// children.
-    fn find_rows(&mut self, upper: &CscMatrix, parents: &[Option<usize>]) {
-        let after = Neighbours::after(upper, &inverse(&self.order));
+    /// children. `columns` are the nodes of the graph in the final order.
+    fn find_rows(&mut self, after: &Neighbours, columns: &[usize], parents: &[Option<usize>]) {
+        let mut rank = vec![0; columns.len()];
+        for (new, &node) in zip(0.., columns) {
+            rank[node] = new;
+        }
         let mut seen = vec![usize::MAX; self.order.len()];
         // The last child of each block, and the child before each one.
         let (mut child, mut sibling) =
@@ -158,10 +174,13 @@ impl Pattern {
         for (b, shape) in self.blocks.iter().enumerate() {
             let (start, end) = (self.rows.len(), first + shape.width);
             starts.push(start);
-            for row in after.of(first..end) {
-                if row >= end && seen[row] != b {
-                    seen[row] = b;
-                    self.rows.push(row as u32);
+            for &node in &columns[first..end] {
+                for neighbour in after.of(node) {
+                    let row = rank[neighbour];
+                    if row as usize >= end && seen[row as usize] != b {
+                        seen[row as usize] = b;
+                        self.rows.push(row);
+                    }
                 }
             }
             let mut next = child[b];
@@ -186,63 +205,53 @@ impl Pattern {
 }
 
 /// The place of each node in an order.
-pub(super) fn inverse(order: &[u32]) -> Vec<usize> {
+pub(super) fn inverse(order: &[u32]) -> Vec<u32> {
     let mut rank = vec![0; order.len()];
-    for (new, &old) in order.iter().enumerate() {
+    for (new, &old) in zip(0.., order) {
         rank[old as usize] = new;
     }
     rank
 }
 
+/// Moves the nodes of a graph to the places `rank`. Then the lower node of each edge
+/// comes first.
+fn renumber(edges: &mut [[u32; 2]], rank: &[u32]) {
+    for edge in edges {
+        let [i, j] = edge.map(|node| rank[node as usize]);
+        *edge = [i.min(j), i.max(j)];
+    }
+}
+
 /// For each node of the graph of a matrix, some of its neighbours in any order.
 struct Neighbours {
-    starts: Vec<usize>,
+    starts: Vec<u32>,
     nodes: Vec<u32>,
 }
 
 impl Neighbours {
-    /// Those before each node, after the nodes of a matrix with this upper triangle move
-    /// to the places `rank`.
-    fn before(upper: &CscMatrix, rank: &[usize]) -> Self {
-        Self::new(upper, rank, |low, high| (high, low))
-    }
-
-    /// Those after each node.
-    fn after(upper: &CscMatrix, rank: &[usize]) -> Self {
-        Self::new(upper, rank, |low, high| (low, high))
-    }
-
-    /// `choose` takes the lower and the higher node of an edge, and returns the node that
-    /// lists the edge and its neighbour.
-    fn new(
-        upper: &CscMatrix,
-        rank: &[usize],
-        choose: impl Fn(usize, usize) -> (usize, usize),
-    ) -> Self {
-        let edges = || {
-            let entries = upper.entries().filter(|(i, j, _)| i != j);
-            let edges = entries.map(|(i, j, _)| (rank[i], rank[j]));
-            edges.map(|(i, j)| choose(i.min(j), i.max(j)))
-        };
+    /// Lists the second node of each edge at the first one.
+    fn new(n: usize, edges: impl ExactSizeIterator<Item = [u32; 2]> + Clone) -> Self {
         // Where the next neighbour of each node goes. In the end, that is where those of
         // the next node start.
-        let mut starts = vec![0; rank.len() + 2];
-        edges().for_each(|(node, _)| starts[node + 2] += 1);
-        for j in 0..rank.len() {
+        let mut starts = vec![0; n + 2];
+        for [node, _] in edges.clone() {
+            starts[node as usize + 2] += 1;
+        }
+        for j in 0..n {
             starts[j + 2] += starts[j + 1];
         }
-        let mut nodes = vec![0; starts[rank.len() + 1]];
-        for (node, neighbour) in edges() {
-            nodes[starts[node + 1]] = neighbour as u32;
-            starts[node + 1] += 1;
+        let mut nodes = vec![0; edges.len()];
+        for [node, neighbour] in edges {
+            let next = &mut starts[node as usize + 1];
+            nodes[*next as usize] = neighbour;
+            *next += 1;
         }
         Self { starts, nodes }
     }
 
-    /// The neighbours of a range of nodes.
-    fn of(&self, nodes: Range<usize>) -> impl Iterator<Item = usize> {
-        let neighbours = &self.nodes[self.starts[nodes.start]..self.starts[nodes.end]];
-        neighbours.iter().map(|&i| i as usize)
+    fn of(&self, node: usize) -> impl Iterator<Item = usize> {
+        let neighbours = self.starts[node] as usize..self.starts[node + 1] as usize;
+        self.nodes[neighbours].iter().map(|&i| i as usize)
     }
 }
 
@@ -253,7 +262,7 @@ fn elimination_tree(before: &Neighbours, n: usize) -> Vec<Option<usize>> {
     // Shortcuts to the last ancestor so far.
     let mut ancestor: Vec<usize> = (0..n).collect();
     for j in 0..n {
-        for i in before.of(j..j + 1) {
+        for i in before.of(j) {
             let top = find(&mut ancestor, i);
             if top != j {
                 parent[top] = Some(j);
@@ -285,16 +294,16 @@ fn subtree_sizes(parent: &[Option<usize>]) -> Vec<usize> {
 }
 
 /// The places of the nodes when each subtree takes neighbouring ones and ends with its
-/// root. This does not change the entries of `L`.
-fn postorder(parent: &[Option<usize>]) -> Vec<usize> {
+/// root.
+fn postorder(parent: &[Option<usize>]) -> Vec<u32> {
     let size = subtree_sizes(parent);
     let mut place = vec![0; parent.len()];
     // One more than the last free place, below each node and for the roots.
-    let (mut free, mut free_roots) = (vec![0; parent.len()], parent.len());
+    let (mut free, mut free_roots) = (vec![0; parent.len()], parent.len() as u32);
     for j in (0..parent.len()).rev() {
         let free_above = parent[j].map_or(&mut free_roots, |p| &mut free[p]);
         place[j] = *free_above - 1;
-        *free_above -= size[j];
+        *free_above -= size[j] as u32;
         free[j] = place[j];
     }
     place
@@ -306,27 +315,17 @@ fn postorder(parent: &[Option<usize>]) -> Vec<usize> {
 /// matrix in that row to `i`. The number of ways through a column is a sum over its
 /// subtree if each way adds one where it starts and takes one away where it meets an
 /// earlier way (Gilbert, Ng and Peyton, 1994). This does not visit the entries of `L`.
-fn count_entries(upper: &CscMatrix, rank: &[usize], parent: &[Option<usize>]) -> Vec<usize> {
+/// The columns must be in postorder.
+fn count_entries(after: &Neighbours, parent: &[Option<usize>]) -> Vec<usize> {
     let n = parent.len();
-    // In postorder, the subtree of a column is the range that ends with it.
-    let place = postorder(parent);
-    let rank: Vec<usize> = rank.iter().map(|&j| place[j]).collect();
-    let after = Neighbours::after(upper, &rank);
-    let parent = {
-        let mut moved = vec![None; n];
-        for (&new, p) in zip(&place, parent) {
-            moved[new] = p.map(|p| place[p]);
-        }
-        moved
-    };
-    let size = subtree_sizes(&parent);
+    let size = subtree_sizes(parent);
     // The diagonal is a way of its own. It starts at a leaf and else at the children,
     // of which all but one end there.
     let mut change: Vec<isize> = size.iter().map(|&size| isize::from(size == 1)).collect();
     let mut last = vec![None; n];
     let mut ancestor: Vec<usize> = (0..n).collect();
     for j in 0..n {
-        for i in after.of(j..j + 1) {
+        for i in after.of(j) {
             // An earlier entry in the subtree of `j` has a way through `j`.
             let before = last[i].replace(j);
             if before.is_none_or(|before| before + size[j] <= j) {
@@ -346,7 +345,7 @@ fn count_entries(upper: &CscMatrix, rank: &[usize], parent: &[Option<usize>]) ->
             change[p] += change[j];
         }
     }
-    place.iter().map(|&j| change[j] as usize).collect()
+    change.into_iter().map(|count| count as usize).collect()
 }
 
 #[cfg(test)]
@@ -368,14 +367,22 @@ mod tests {
         for spread in [2, 5, 11] {
             let n = 40;
             let edges = |j: usize| (0..j).filter(move |i| (i * i + 7 * j) % (spread * 5) < 2);
-            let entries = (0..n).flat_map(|j| edges(j).map(move |i| (i, j, 1.)));
-            let upper = CscMatrix::from_triplets(n, n, entries.collect::<Vec<_>>()).unwrap();
-            let rank: Vec<usize> = (0..n).map(|j| (j * 17 + 3) % n).collect();
-            let parent = elimination_tree(&Neighbours::before(&upper, &rank), n);
-            let after = Neighbours::after(&upper, &rank);
+            let mut edges: Vec<_> = (0..n)
+                .flat_map(|j| edges(j).map(move |i| [i as u32, j as u32]))
+                .collect();
+            let rank: Vec<u32> = (0..n as u32).map(|j| (j * 17 + 3) % n as u32).collect();
+            let tree = |edges: &[[u32; 2]]| {
+                let turned = edges.iter().map(|&[low, high]| [high, low]);
+                elimination_tree(&Neighbours::new(n, turned), n)
+            };
+            renumber(&mut edges, &rank);
+            let place = postorder(&tree(&edges));
+            renumber(&mut edges, &place);
+            let parent = tree(&edges);
+            let after = Neighbours::new(n, edges.iter().copied());
 
             // Eliminating a column connects all rows below it.
-            let mut rows: Vec<Vec<usize>> = (0..n).map(|j| after.of(j..j + 1).collect()).collect();
+            let mut rows: Vec<Vec<usize>> = (0..n).map(|j| after.of(j).collect()).collect();
             let mut counts = Vec::new();
             for j in 0..n {
                 rows[j].sort_unstable();
@@ -387,7 +394,7 @@ mod tests {
                 }
                 counts.push(1 + others.len());
             }
-            assert_eq!(count_entries(&upper, &rank, &parent), counts);
+            assert_eq!(count_entries(&after, &parent), counts);
         }
     }
 

@@ -138,7 +138,8 @@ impl Factor {
         };
         let rank = inverse(&order);
         let place = |(i, j): (usize, usize)| {
-            let (row, column) = (rank[i].max(rank[j]), rank[i].min(rank[j]));
+            let (i, j) = (rank[i] as usize, rank[j] as usize);
+            let (row, column) = (i.max(j), i.min(j));
             let b = block_of[column];
             let within = if row < starts[b].column + blocks[b].width {
                 row - starts[b].column
@@ -151,7 +152,7 @@ impl Factor {
         let entries = entries.map(place).collect();
 
         let mut targets = Vec::with_capacity(rows.len());
-        let mut places = Vec::new();
+        let mut places = Vec::with_capacity(rows.len());
         for b in 0..blocks.len() {
             let mut own = rows_of(b);
             while let Some(&row) = own.first() {
