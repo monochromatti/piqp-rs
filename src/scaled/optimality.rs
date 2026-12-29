@@ -1,6 +1,6 @@
 //! The conditions of a solution, and the proofs that there is none.
 
-use super::{Point, ScaledProblem};
+use super::{LimitTarget, Point, RowBuffers, ScaledProblem};
 use crate::vector::{dot, largest};
 use std::iter::zip;
 
@@ -32,7 +32,7 @@ const PROOF_MARGIN: f64 = 10.;
 
 impl ScaledProblem {
     /// Sets `r_x = -(P x + c)` and `r_y = b - A x`, the residuals without multipliers.
-    pub fn evaluate_x(&self, x: &[f64], r: &mut Point) {
+    pub fn evaluate_x<S>(&self, x: &[f64], r: &mut Point<S>) {
         r.x.copy_from_slice(&self.c);
         self.hessian.add_symmetric_mul(1., x, &mut r.x);
         r.x.iter_mut().for_each(|r| *r = -*r);
@@ -41,30 +41,29 @@ impl ScaledProblem {
     }
 
     /// Sets `r = (-gradient, b - A x, h - H x - s)`. Overwrites `forces`, which is as
-    /// long as `x`, and `rows`, which have one entry for each row.
+    /// long as `x`, and `rows`.
     pub fn evaluate(
         &self,
         v: &Point,
-        r: &mut Point,
+        r: &mut Point<()>,
         forces: &mut [f64],
-        rows: &mut [Vec<f64>; 2],
+        rows: &mut RowBuffers,
     ) -> Quality {
         r.x.fill(0.);
         self.hessian.add_symmetric_mul(1., &v.x, &mut r.x);
         let curvature = dot(&v.x, &r.x);
 
         // Both products with a matrix take one pass over its entries.
-        let [net, values] = rows;
-        self.set_row_forces(&v.z, net);
-        let (net, net_variables) = net.split_at(self.m);
-        let (g_x, values_variables) = values.split_at_mut(self.m);
+        self.set_row_forces(&v.z, &mut rows.net);
+        let (net, net_variables) = rows.net.split_at(self.m);
+        let (g_x, values_variables) = rows.values.split_at_mut(self.m);
         for (out, (beta, net)) in zip(&mut *forces, zip(&self.beta, net_variables)) {
             *out = beta * net;
         }
         self.at.mul_both(&v.y, forces, &v.x, &mut r.y);
         self.gt.mul_both(net, forces, &v.x, g_x);
         self.set_variable_values(&v.x, values_variables);
-        for (r, value) in zip(&mut r.z, self.limit_values(values)) {
+        for (r, value) in zip(&mut r.z, self.limit_values(&rows.values)) {
             *r = value;
         }
 
@@ -72,7 +71,7 @@ impl ScaledProblem {
         let primal_terms = [
             self.primal_norm(&r.y, &r.z),
             self.size_bh,
-            self.primal_norm(&[], &v.s),
+            self.slack_norm(&v.s),
         ];
         for (r, (c, force)) in zip(&mut r.x, zip(&self.c, &*forces)) {
             *r = -(*r + c + force);
@@ -126,12 +125,12 @@ impl ScaledProblem {
     /// that is close enough to zero satisfies the constraints. That region must
     /// contain the given `x` by a wide margin, or a small `r` proves nothing.
     /// Overwrites `rows`, which has one entry for each row.
-    pub fn proves_infeasible(
+    pub fn proves_infeasible<A, B>(
         &self,
-        direction: &Point,
+        direction: &Point<A>,
         x: &[f64],
         tolerance: f64,
-        proof: &mut Point,
+        proof: &mut Point<B>,
         rows: &mut [f64],
     ) -> bool {
         let Point { x: r, y, z, .. } = proof;
@@ -147,7 +146,7 @@ impl ScaledProblem {
         self.at.add_mul(1., y, r);
         self.gt.add_mul(1., net, r);
         for (z, limit) in zip(&mut *z, &self.limits) {
-            if let Some(j) = limit.row().checked_sub(self.m)
+            if let LimitTarget::Variable(j) = limit.target(self.m)
                 && limit.sign() * r[j] < 0.
             {
                 *z -= limit.sign() * r[j] / self.beta[j];
@@ -173,11 +172,11 @@ impl ScaledProblem {
     /// Whether `x` is a direction of endless descent: `cᵀ x < 0`, `P x = 0`, `A x = 0`
     /// and `H x ≤ 0`. If so, `proof` holds it, with a largest entry of one. Overwrites
     /// `rows`, which has one entry for each row.
-    pub fn proves_unbounded(
+    pub fn proves_unbounded<S>(
         &self,
         x: &[f64],
         tolerance: f64,
-        proof: &mut Point,
+        proof: &mut Point<S>,
         rows: &mut [f64],
     ) -> bool {
         let size = self.x_norm(x);
@@ -193,7 +192,7 @@ impl ScaledProblem {
         self.set_row_values(x, rows);
         let mut rises = zip(self.limit_values(rows), &self.limits);
         let proven = self.dual_norm(px) <= error
-            && self.primal_norm(ax, &[]) <= error
+            && self.equality_norm(ax) <= error
             && rises.all(|(rise, limit)| rise / self.f[limit.row()] <= error);
         if proven {
             for (out, x) in zip(px, x) {

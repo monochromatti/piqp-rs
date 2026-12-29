@@ -18,6 +18,8 @@
 //! error that is already there.
 
 use super::Solver;
+use crate::kkt::SolveCheck;
+use crate::ldlt::FactorError;
 use crate::scaled::Point;
 use crate::vector::largest;
 use std::iter::zip;
@@ -37,21 +39,15 @@ impl Solver {
     /// The paper shifts all entries of `s` and `z` by the most negative one, after
     /// which one large violation has moved every entry far away. Here the mean
     /// product after such a shift only serves as the target `μ` of the map.
-    pub(super) fn cold_start(&mut self) -> bool {
+    pub(super) fn cold_start(&mut self) -> Result<(), FactorError> {
         self.point.x.fill(0.);
         self.point.y.fill(0.);
         self.point.s.fill(1.);
         self.point.z.fill(1.);
-        let solved = self.factorized(|solver| {
-            let (problem, rhs) = (&solver.problem, &mut solver.rhs);
-            problem.evaluate_x(&solver.point.x, rhs);
-            rhs.z.copy_from_slice(&problem.h);
-            rhs.s.fill(0.);
-            solver.kkt.solve(problem, rhs, true, &mut solver.step)
-        });
-        if !solved {
-            return false;
-        }
+        self.problem.evaluate_x(&self.point.x, &mut self.rhs);
+        self.rhs.z.copy_from_slice(&self.problem.h);
+        self.rhs.s.fill(0.);
+        self.solve_rhs()?;
         let Point { x, y, z, s } = &self.step;
         self.point.x.copy_from_slice(x);
         self.point.y.copy_from_slice(y);
@@ -62,7 +58,7 @@ impl Solver {
         for (k, z) in z.iter().enumerate() {
             (self.point.z[k], self.point.s[k]) = pair(*z, mu);
         }
-        true
+        Ok(())
     }
 
     /// Moves the guess in `x`, `y` and `z` into the interior. The slacks follow from
@@ -87,14 +83,10 @@ impl Solver {
             *s = s.max(SMALLEST_SLACK);
         }
         self.point.z.fill(1.);
-        let solved = self.factorized(|solver| {
-            let (problem, x, rhs) = (&solver.problem, &solver.point.x, &mut solver.rhs);
-            problem.evaluate_x(x, rhs);
-            rhs.z.fill(0.);
-            rhs.s.fill(0.);
-            solver.kkt.solve(problem, rhs, true, &mut solver.step)
-        });
-        if !solved {
+        self.problem.evaluate_x(&self.point.x, &mut self.rhs);
+        self.rhs.z.fill(0.);
+        self.rhs.s.fill(0.);
+        if self.solve_rhs().is_err() {
             // The variables alone still help.
             self.step.y.fill(0.);
             self.step.z.fill(0.);
@@ -105,10 +97,25 @@ impl Solver {
         }
     }
 
+    /// Factorizes at `point` and solves `K step = rhs`.
+    fn solve_rhs(&mut self) -> Result<(), FactorError> {
+        self.retry_factorized(|s| {
+            let mut factored = s.kkt.factorize(
+                &s.problem,
+                &s.point,
+                s.state.dual.weight,
+                s.state.primal.weight,
+                s.state.shift(),
+                s.settings.deadline(),
+            )?;
+            Ok(factored.solve(&s.problem, &s.rhs, SolveCheck::Checked, &mut s.step))
+        })
+    }
+
     /// `s = h - H x`, which may be negative.
     fn set_slacks(&mut self) {
         let (problem, Point { x, s, .. }) = (&self.problem, &mut self.point);
-        let rows = &mut self.rows[0];
+        let rows = &mut self.rows.values;
         problem.set_row_values(x, rows);
         for (s, (h, value)) in zip(s, zip(&problem.h, problem.limit_values(rows))) {
             *s = h - value;

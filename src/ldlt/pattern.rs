@@ -13,7 +13,7 @@
 //!
 //! and a block joins its parent in the elimination tree if that takes less time.
 
-use crate::sparse::{CscMatrix, sorted_by_key};
+use crate::sparse::{UpperTriangular, sorted_by_key};
 use std::iter::zip;
 
 /// Blocks in the order of elimination.
@@ -74,9 +74,8 @@ struct Draft {
 }
 
 impl Pattern {
-    /// Divides the factor of a symmetric matrix, given by its upper triangle and an
-    /// order of elimination.
-    pub fn new(upper: &CscMatrix, order: &[u32]) -> Self {
+    /// Divides the factor of a symmetric matrix given an order of elimination.
+    pub fn new(upper: &UpperTriangular, order: &[u32]) -> Self {
         let n = order.len();
         let mut edges = Vec::with_capacity(upper.nnz());
         let entries = upper.entries().filter(|(i, j, _)| i != j);
@@ -355,7 +354,9 @@ mod tests {
     /// The widths and lengths of the blocks of a matrix with the given edges `i < j`.
     fn shapes(n: usize, edges: impl Iterator<Item = (usize, usize)>) -> Vec<(usize, usize)> {
         let entries = edges.chain((0..n).map(|j| (j, j)));
-        let upper = CscMatrix::from_triplets(n, n, entries.map(|(i, j)| (i, j, 1.))).unwrap();
+        let upper = crate::sparse::CscMatrix::from_triplets(n, n, entries.map(|(i, j)| (i, j, 1.)))
+            .unwrap()
+            .upper_triangle();
         let order: Vec<u32> = (0..n as u32).collect();
         let pattern = Pattern::new(&upper, &order);
         let blocks = pattern.blocks.iter();

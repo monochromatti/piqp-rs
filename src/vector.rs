@@ -12,6 +12,7 @@ const LANES: usize = 4;
 /// results.
 #[inline(always)]
 fn fold<T: Copy>(a: &[f64], b: &[f64], start: T, step: impl Fn(T, f64, f64) -> T) -> [T; LANES] {
+    debug_assert_eq!(a.len(), b.len());
     let mut parts = [start; LANES];
     let ((a, a_rest), (b, b_rest)) = (a.as_chunks::<LANES>(), b.as_chunks::<LANES>());
     for (a, b) in zip(a, b) {
@@ -69,6 +70,8 @@ pub(crate) fn longest_step(values: &[f64], step: &[f64], tau: f64) -> f64 {
 
 /// `out = a - b`.
 pub(crate) fn subtract(out: &mut [f64], a: &[f64], b: &[f64]) {
+    debug_assert_eq!(out.len(), a.len());
+    debug_assert_eq!(a.len(), b.len());
     for (out, (a, b)) in zip(out, zip(a, b)) {
         *out = a - b;
     }
@@ -76,6 +79,7 @@ pub(crate) fn subtract(out: &mut [f64], a: &[f64], b: &[f64]) {
 
 /// `out += factor * v`.
 pub(crate) fn add_scaled(out: &mut [f64], factor: f64, v: &[f64]) {
+    debug_assert_eq!(out.len(), v.len());
     for (out, v) in zip(out, v) {
         *out += factor * v;
     }
@@ -90,6 +94,7 @@ pub(crate) fn scale(v: &mut [f64], factor: f64) {
 
 /// `v *= factors`, element by element.
 pub(crate) fn multiply(v: &mut [f64], factors: &[f64]) {
+    debug_assert_eq!(v.len(), factors.len());
     for (v, factor) in zip(v, factors) {
         *v *= factor;
     }

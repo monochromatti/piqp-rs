@@ -16,6 +16,7 @@
 //! Few columns take short loops, which the compiler unrolls for a literal number of
 //! columns. For many columns, `faer` computes the products.
 
+use super::FactorError;
 use crate::settings::Deadline;
 use faer::linalg::matmul::matmul;
 use faer::{Accum, MatMut, MatRef, Par};
@@ -67,7 +68,6 @@ fn subtract_scaled(out: &mut [f64], factor: f64, v: &[f64]) {
 }
 
 /// Eliminates the columns of a block, after adding `shift` to the size of each pivot.
-/// Returns false if a pivot is zero or not finite, or if the deadline passes.
 pub(super) fn eliminate(
     block: &mut [f64],
     width: usize,
@@ -76,13 +76,13 @@ pub(super) fn eliminate(
     scaled: &mut [f64],
     work: &mut [f64],
     deadline: Deadline,
-) -> bool {
+) -> Result<(), FactorError> {
     let mut regular = true;
     for start in (0..width).step_by(PANEL) {
         let end = (start + PANEL).min(width);
         if start > 0 {
             if deadline.passed() {
-                return false;
+                return Err(FactorError::TimeLimit);
             }
             let (left, panel) = block.split_at_mut(start * height);
             let (rows, targets) = (height - start, end - start);
@@ -96,7 +96,7 @@ pub(super) fn eliminate(
         }
         regular &= eliminate_panel(block, height, shift, start, end);
     }
-    regular
+    regular.then_some(()).ok_or(FactorError::Singular)
 }
 
 /// Eliminates the columns from `start` to `end`, which the earlier ones have changed.

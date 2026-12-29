@@ -17,19 +17,56 @@ mod pattern;
 
 use crate::Error;
 use crate::settings::Deadline;
-use crate::sparse::CscMatrix;
+use crate::sparse::UpperTriangular;
 use factor::Factor;
 use order::elimination_order;
 use pattern::Pattern;
+use std::ops::{Index, IndexMut};
+
+/// Why a factorization did not complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FactorError {
+    /// A pivot vanished or became non-finite.
+    Singular,
+    /// [`Settings::deadline`](crate::Settings::deadline) passed.
+    TimeLimit,
+}
+
+/// The position of a matrix entry inside an [`Ldlt`] factor's storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub(crate) struct EntryPlace(u32);
+
+/// Mutable view of the values to factorize next, indexed only by [`EntryPlace`].
+pub(crate) struct ValuesMut<'a>(&'a mut [f64]);
+
+impl Index<EntryPlace> for ValuesMut<'_> {
+    type Output = f64;
+
+    #[inline(always)]
+    fn index(&self, place: EntryPlace) -> &f64 {
+        &self.0[place.0 as usize]
+    }
+}
+
+impl IndexMut<EntryPlace> for ValuesMut<'_> {
+    #[inline(always)]
+    fn index_mut(&mut self, place: EntryPlace) -> &mut f64 {
+        &mut self.0[place.0 as usize]
+    }
+}
 
 /// A symmetric matrix of fixed pattern and its factors.
 pub(crate) struct Ldlt(Factor);
 
 impl Ldlt {
-    /// Orders and analyses the pattern of a symmetric matrix, given by its
-    /// upper triangle, and allocates all memory. Also returns the place of each
-    /// entry of the pattern among the [values](Self::values_mut).
-    pub fn new(upper: &CscMatrix, deadline: Deadline) -> Result<(Self, Vec<u32>), Error> {
+    /// Orders and analyses the pattern of a symmetric matrix and allocates all memory.
+    /// Also returns the place of each entry of the pattern among the
+    /// [values](Self::clear_values).
+    pub fn new(
+        upper: &UpperTriangular,
+        deadline: Deadline,
+    ) -> Result<(Self, Vec<EntryPlace>), Error> {
         if u32::try_from(upper.nnz()).is_err() {
             let message = "the matrix has more than 2³² entries";
             return Err(Error::Factorization(message.into()));
@@ -44,17 +81,15 @@ impl Ldlt {
         Ok((Self(factor), places))
     }
 
-    /// The values to factorize next. All must be set, and those that are no place of
-    /// an entry must be zero, because the factors replace them.
-    pub fn values_mut(&mut self) -> &mut [f64] {
-        self.0.values_mut()
+    /// Zeroes all stored entries and returns a view to fill before [`factorize`](Self::factorize).
+    pub fn clear_values(&mut self, deadline: Deadline) -> Result<ValuesMut<'_>, FactorError> {
+        self.0.clear_values(deadline)
     }
 
     /// Computes `L` and `D` from the values. Each pivot moves away from zero by `shift`
     /// when it is known. Added to the diagonal of the matrix, a small shift would be lost
-    /// beside large values that later cancel. Returns false if a pivot is zero or the
-    /// deadline passes.
-    pub fn factorize(&mut self, shift: f64, deadline: Deadline) -> bool {
+    /// beside large values that later cancel.
+    pub fn factorize(&mut self, shift: f64, deadline: Deadline) -> Result<(), FactorError> {
         self.0.factorize(shift, deadline)
     }
 
@@ -67,10 +102,11 @@ impl Ldlt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sparse::CscMatrix;
     use std::time::Instant;
 
     /// A quasi-definite matrix from a cheap deterministic sequence.
-    fn sample(n: usize, negative: usize) -> CscMatrix {
+    fn sample(n: usize, negative: usize) -> UpperTriangular {
         let mut state = 7u64;
         let mut next = || {
             state = state
@@ -100,28 +136,35 @@ mod tests {
             let sign = if j < positive { 1. } else { -1. };
             entries.push((j, j, sign * (1. + sum + next())));
         }
-        CscMatrix::from_triplets(n, n, entries).unwrap()
+        CscMatrix::from_triplets(n, n, entries)
+            .unwrap()
+            .upper_triangle()
     }
 
     /// The positive definite matrix `n I + S`, where `S` has an entry of one at each
     /// place `i < j` that `connected` selects.
-    fn shifted_graph(n: usize, connected: impl Fn(usize, usize) -> bool) -> CscMatrix {
+    fn shifted_graph(n: usize, connected: impl Fn(usize, usize) -> bool) -> UpperTriangular {
         let edges = (0..n).flat_map(|j| (0..j).map(move |i| (i, j)));
         let edges = edges.filter(|&(i, j)| connected(i, j));
         let entries = edges.map(|(i, j)| (i, j, 1.));
         let diagonal = (0..n).map(|j| (j, j, n as f64));
-        CscMatrix::from_triplets(n, n, entries.chain(diagonal)).unwrap()
+        CscMatrix::from_triplets(n, n, entries.chain(diagonal))
+            .unwrap()
+            .upper_triangle()
     }
 
-    fn set_values(factors: &mut Ldlt, places: &[u32], entries: &[f64]) {
-        let values = factors.values_mut();
-        values.fill(0.);
+    fn set_values(factors: &mut Ldlt, places: &[EntryPlace], entries: &[f64]) {
+        let mut values = factors.clear_values(Deadline(None)).unwrap();
         for (&place, v) in places.iter().zip(entries) {
-            values[place as usize] = *v;
+            values[place] = *v;
         }
     }
 
-    fn factorize(factors: &mut Ldlt, places: &[u32], entries: &[f64]) -> bool {
+    fn factorize(
+        factors: &mut Ldlt,
+        places: &[EntryPlace],
+        entries: &[f64],
+    ) -> Result<(), FactorError> {
         set_values(factors, places, entries);
         factors.factorize(0., Deadline(None))
     }
@@ -140,7 +183,7 @@ mod tests {
         ] {
             let n = matrix.ncols();
             let (mut factors, places) = Ldlt::new(&matrix, Deadline(None)).unwrap();
-            assert!(factorize(&mut factors, &places, matrix.values()));
+            assert_eq!(factorize(&mut factors, &places, matrix.values()), Ok(()));
             let b: Vec<f64> = (0..n).map(|i| (i as f64).sin()).collect();
             let mut x = b.clone();
             factors.solve(&mut x);
@@ -154,11 +197,11 @@ mod tests {
     fn refactorization_uses_the_new_values() {
         let mut matrix = sample(30, 10);
         let (mut factors, places) = Ldlt::new(&matrix, Deadline(None)).unwrap();
-        assert!(factorize(&mut factors, &places, matrix.values()));
+        assert_eq!(factorize(&mut factors, &places, matrix.values()), Ok(()));
         for (k, v) in matrix.values_mut().iter_mut().enumerate() {
             *v *= 1. + 0.1 * (k as f64).cos();
         }
-        assert!(factorize(&mut factors, &places, matrix.values()));
+        assert_eq!(factorize(&mut factors, &places, matrix.values()), Ok(()));
         let mut x = vec![1.; 30];
         factors.solve(&mut x);
         let mut residual = vec![1.; 30];
@@ -176,11 +219,14 @@ mod tests {
     #[test]
     fn a_shift_survives_large_values_that_cancel() {
         // The second pivot is 1e10 - 1e10, and 1e10 + 1e-8 rounds to 1e10.
-        let matrix = CscMatrix::from_rows(&[[1e10, 1e10], [0., 1e10]]);
+        let matrix = CscMatrix::from_rows(&[[1e10, 1e10], [0., 1e10]]).upper_triangle();
         let (mut factors, places) = Ldlt::new(&matrix, Deadline(None)).unwrap();
-        assert!(!factorize(&mut factors, &places, matrix.values()));
+        assert_eq!(
+            factorize(&mut factors, &places, matrix.values()),
+            Err(FactorError::Singular)
+        );
         set_values(&mut factors, &places, matrix.values());
-        assert!(factors.factorize(1e-8, Deadline(None)));
+        assert_eq!(factors.factorize(1e-8, Deadline(None)), Ok(()));
         let mut x = [0., 1.];
         factors.solve(&mut x);
         assert!((x[1] * 1e-8 - 1.).abs() < 1e-12, "{x:?}");
@@ -189,10 +235,13 @@ mod tests {
     #[test]
     fn a_zero_pivot_is_reported_and_leaves_the_storage_usable() {
         // [1 1; 1 1] is singular, [1 1; 1 3] is not.
-        let matrix = CscMatrix::from_rows(&[[1., 1.], [0., 1.]]);
+        let matrix = CscMatrix::from_rows(&[[1., 1.], [0., 1.]]).upper_triangle();
         let (mut factors, places) = Ldlt::new(&matrix, Deadline(None)).unwrap();
-        assert!(!factorize(&mut factors, &places, &[1., 1., 1.]));
-        assert!(factorize(&mut factors, &places, &[1., 1., 3.]));
+        assert_eq!(
+            factorize(&mut factors, &places, &[1., 1., 1.]),
+            Err(FactorError::Singular)
+        );
+        assert_eq!(factorize(&mut factors, &places, &[1., 1., 3.]), Ok(()));
         let mut x = vec![3., 5.];
         factors.solve(&mut x);
         assert!((x[0] - 2.).abs() < 1e-15 && (x[1] - 1.).abs() < 1e-15);
