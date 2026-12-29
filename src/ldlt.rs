@@ -50,10 +50,12 @@ impl Ldlt {
         self.0.values_mut()
     }
 
-    /// Computes `L` and `D` from the values. Returns false if a pivot is zero or
-    /// the deadline passes.
-    pub fn factorize(&mut self, deadline: Deadline) -> bool {
-        self.0.factorize(deadline)
+    /// Computes `L` and `D` from the values. Each pivot moves away from zero by `shift`
+    /// when it is known. Added to the diagonal of the matrix, a small shift would be lost
+    /// beside large values that later cancel. Returns false if a pivot is zero or the
+    /// deadline passes.
+    pub fn factorize(&mut self, shift: f64, deadline: Deadline) -> bool {
+        self.0.factorize(shift, deadline)
     }
 
     /// Replaces the right-hand side `b` by the solution.
@@ -111,13 +113,17 @@ mod tests {
         CscMatrix::from_triplets(n, n, entries.chain(diagonal)).unwrap()
     }
 
-    fn factorize(factors: &mut Ldlt, places: &[u32], entries: &[f64]) -> bool {
+    fn set_values(factors: &mut Ldlt, places: &[u32], entries: &[f64]) {
         let values = factors.values_mut();
         values.fill(0.);
         for (&place, v) in places.iter().zip(entries) {
             values[place as usize] = *v;
         }
-        factors.factorize(Deadline(None))
+    }
+
+    fn factorize(factors: &mut Ldlt, places: &[u32], entries: &[f64]) -> bool {
+        set_values(factors, places, entries);
+        factors.factorize(0., Deadline(None))
     }
 
     #[test]
@@ -165,6 +171,19 @@ mod tests {
         let expired = Deadline(Some(Instant::now()));
         let result = Ldlt::new(&sample(12, 5), expired);
         assert_eq!(result.err(), Some(Error::TimeLimit));
+    }
+
+    #[test]
+    fn a_shift_survives_large_values_that_cancel() {
+        // The second pivot is 1e10 - 1e10, and 1e10 + 1e-8 rounds to 1e10.
+        let matrix = CscMatrix::from_rows(&[[1e10, 1e10], [0., 1e10]]);
+        let (mut factors, places) = Ldlt::new(&matrix, Deadline(None)).unwrap();
+        assert!(!factorize(&mut factors, &places, matrix.values()));
+        set_values(&mut factors, &places, matrix.values());
+        assert!(factors.factorize(1e-8, Deadline(None)));
+        let mut x = [0., 1.];
+        factors.solve(&mut x);
+        assert!((x[1] * 1e-8 - 1.).abs() < 1e-12, "{x:?}");
     }
 
     #[test]
