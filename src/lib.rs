@@ -19,7 +19,7 @@ pub use solution::{Info, Solution, Status};
 pub use solver::Solver;
 pub use sparse::CscMatrix;
 
-/// Why a problem or its settings were rejected.
+/// Why there is no solver for a problem, or why a change was rejected.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum Error {
     /// A matrix is malformed.
@@ -44,6 +44,9 @@ pub enum Error {
     /// A setting is outside its range.
     #[error("setting `{0}` {1}")]
     Setting(&'static str, &'static str),
+    /// [`Settings::deadline`] passed before the problem was ready.
+    #[error("the deadline passed during the setup")]
+    TimeLimit,
     /// The linear system is too large to analyse.
     #[error("factorization: {0}")]
     Factorization(String),

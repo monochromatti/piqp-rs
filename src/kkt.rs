@@ -33,14 +33,28 @@
 //! `B Δx - C ν = r` with a diagonal `C`, the compliance. [`KktForm`] says in which of
 //! them `ν = C⁻¹ (B Δx - r)` is also eliminated, which adds `Bᵀ C⁻¹ B` to the block in
 //! `x`.
+//!
+//! The factors belong to a matrix `F` that differs from the system matrix `K` by rounding
+//! errors and sometimes by a shift of the diagonal. Generalized conjugate residuals
+//! (Eisenstat, Elman and Schultz, 1983) remove the difference. Each step improves the
+//! solution `v` with the error `e = b - K v` along one direction,
+//!
+//! ```text
+//! p = F⁻¹ e,    v += α p    with the α that minimizes |e - α K p|,
+//! ```
+//!
+//! after it makes `K p` orthogonal to those of the earlier directions. Repeating
+//! `v += F⁻¹ e` alone would hardly improve the parts of `v` for which the shift exceeds
+//! `K`. Here, each direction can remove one such part.
 
 use crate::Error;
 use crate::ldlt::Ldlt;
-use crate::scaled::{Limit, Point, ScaledProblem};
+use crate::scaled::{Point, ScaledProblem};
+use crate::settings::Deadline;
 use crate::sparse::CscMatrix;
-use crate::vector::{all_finite, largest};
+use crate::vector::{add_scaled, all_finite, dot, largest, scale};
 use std::iter::zip;
-use std::mem::{replace, swap};
+use std::mem::{swap, take};
 use std::ops::Range;
 
 /// Which multipliers are eliminated from the linear system of each step.
@@ -80,11 +94,18 @@ struct Block {
     products: Vec<f64>,
 }
 
+/// The largest number of directions along which a solution is improved.
+const DIRECTIONS: usize = 5;
+
+/// A direction `p` and its image `K p`, which has the length one.
+#[derive(Clone, Default)]
+struct Direction {
+    step: Vec<f64>,
+    image: Vec<f64>,
+}
+
 pub(crate) struct KktSystem {
     factors: Ldlt,
-    /// The terms of the factorized matrix that only a new problem changes: all but
-    /// `ρ + β² d` and those with a compliance.
-    constant: Vec<f64>,
     /// The places in the factorized matrix of the entries of `P` and of the diagonal.
     hessian: Vec<u32>,
     diagonal: Vec<u32>,
@@ -109,10 +130,12 @@ pub(crate) struct KktSystem {
     solution: Vec<f64>,
     correction: Vec<f64>,
     error: Vec<f64>,
+    directions: Vec<Direction>,
 }
 
 impl KktSystem {
-    pub fn new(problem: &ScaledProblem, form: KktForm) -> Result<Self, Error> {
+    pub fn new(problem: &ScaledProblem, form: KktForm, deadline: Deadline) -> Result<Self, Error> {
+        deadline.check()?;
         let (n, p, m) = (problem.n, problem.p, problem.m);
         let (y, force, kept) = match form {
             KktForm::Full => (0..p, p..p + m, p + m),
@@ -133,9 +156,10 @@ impl KktSystem {
             *end = terms.len();
         }
         terms.extend((0..n + kept).map(|k| (k, k)));
+        deadline.check()?;
 
         let (pattern, position) = CscMatrix::from_places(n + kept, n + kept, terms);
-        let (mut factors, place) = Ldlt::new(&pattern)?;
+        let (factors, place) = Ldlt::new(&pattern, deadline)?;
         let places: Vec<u32> = position.into_iter().map(|k| place[k]).collect();
         let block = |range: Range<usize>, places: &[u32]| {
             let eliminated = range.end > kept;
@@ -150,7 +174,6 @@ impl KktSystem {
         let start = problem.hessian.nnz();
         let (limits, unknowns) = (2 * (m + n), || vec![0.; n + p + m]);
         let mut system = Self {
-            constant: vec![0.; factors.values_mut().len()],
             factors,
             hessian: places[..start].to_vec(),
             diagonal: places[ends[1]..].to_vec(),
@@ -169,51 +192,41 @@ impl KktSystem {
             solution: unknowns(),
             correction: unknowns(),
             error: unknowns(),
+            directions: vec![
+                Direction {
+                    step: unknowns(),
+                    image: unknowns(),
+                };
+                DIRECTIONS
+            ],
         };
         system.update(problem);
         Ok(system)
     }
 
-    /// Takes the values of the problem. Its patterns must be those of the first one.
+    /// Follows a change in the values of the problem. Its patterns must be those of the
+    /// first one.
     pub fn update(&mut self, problem: &ScaledProblem) {
-        self.constant.fill(0.);
-        for (&place, v) in zip(&self.hessian, problem.hessian.values()) {
-            self.constant[place as usize] += v;
-        }
-        // A row without limits is not part of the system: it becomes `-ν = 0`.
-        let limited = &mut self.row_load;
-        limited.fill(0.);
-        for limit in &problem.limits {
-            limited[limit.row] = 1.;
-        }
-        let [equalities, inequalities] = &mut self.blocks;
-        for (block, rows, limited) in [
-            (equalities, &problem.at, None),
-            (inequalities, &problem.gt, Some(limited)),
-        ] {
+        for (block, rows) in zip(&mut self.blocks, [&problem.at, &problem.gt]) {
             if block.eliminated {
                 let mut products = block.products.iter_mut();
                 for_each_product(rows, |_, _, v| {
                     *products.next().expect("the pattern has all products") = v;
                 });
-            } else {
-                for (&place, (_, r, v)) in zip(&block.places, rows.entries()) {
-                    let scale = limited.as_ref().map_or(1., |limited| limited[r]);
-                    self.constant[place as usize] += scale * v;
-                }
             }
         }
     }
 
     /// Factorizes the matrix at a point. With `shifted`, a small multiple of the
     /// identity makes the pivots safer, and `solve` refines its solutions.
-    /// Returns false if a pivot vanishes.
+    /// Returns false if a pivot vanishes or the deadline passes.
     pub fn factorize(
         &mut self,
         problem: &ScaledProblem,
         point: &Point,
         [rho, delta]: [f64; 2],
         shifted: bool,
+        deadline: Deadline,
     ) -> bool {
         self.s.clone_from(&point.s);
         self.z_inverse.clear();
@@ -224,7 +237,7 @@ impl KktSystem {
             .extend(zip(&self.s, &self.z_inverse).map(weight));
         self.row_weight.fill(0.);
         for (limit, w) in zip(&problem.limits, &self.limit_weight) {
-            self.row_weight[limit.row] += w;
+            self.row_weight[limit.row()] += w;
         }
         let (d, d_variables) = self.row_weight.split_at(problem.m);
         for (curvature, (beta, d)) in zip(&mut self.curvature, zip(&problem.beta, d_variables)) {
@@ -238,7 +251,16 @@ impl KktSystem {
         self.shift = if shifted { 1e-8 } else { 0. };
 
         let matrix = self.factors.values_mut();
-        matrix.copy_from_slice(&self.constant);
+        // This takes long for a large factor, above all the first time.
+        for part in matrix.chunks_mut(1 << 20) {
+            if deadline.passed() {
+                return false;
+            }
+            part.fill(0.);
+        }
+        for (&place, v) in zip(&self.hessian, problem.hessian.values()) {
+            matrix[place as usize] = *v;
+        }
         let (variables, multipliers) = self.diagonal.split_at(problem.n);
         for (&place, curvature) in zip(variables, &self.curvature) {
             matrix[place as usize] += curvature + self.shift;
@@ -254,13 +276,24 @@ impl KktSystem {
                     }
                 }
             } else {
-                for (&place, c) in zip(&multipliers[block.range.clone()], &block.compliance) {
-                    let c = if c.is_finite() { c + self.shift } else { 1. };
-                    matrix[place as usize] -= c;
+                for (&place, v) in zip(&block.places, rows.values()) {
+                    matrix[place as usize] = *v;
+                }
+                let diagonal = &multipliers[block.range.clone()];
+                for (r, (&place, c)) in zip(diagonal, &block.compliance).enumerate() {
+                    matrix[place as usize] = -(c + self.shift);
+                    if c.is_infinite() {
+                        // A row without limits is not part of the system: it becomes
+                        // `-ν = 0`.
+                        matrix[place as usize] = -1.;
+                        for &place in &block.places[rows.col_ptr()[r]..rows.col_ptr()[r + 1]] {
+                            matrix[place as usize] = 0.;
+                        }
+                    }
                 }
             }
         }
-        self.factors.factorize()
+        self.factors.factorize(deadline)
     }
 
     /// Solves for the step. Returns false if it is not finite or, with `checked`, if
@@ -278,7 +311,7 @@ impl KktSystem {
         }
         self.row_load.fill(0.);
         for (limit, (w, q)) in zip(&problem.limits, zip(&self.limit_weight, &step.z)) {
-            self.row_load[limit.row] += limit.sign * (w * q);
+            self.row_load[limit.row()] += limit.sign() * (w * q);
         }
         let (load, load_variables) = self.row_load.split_at(m);
         let (x, multipliers) = self.rhs.split_at_mut(n);
@@ -300,13 +333,13 @@ impl KktSystem {
         let force = &multipliers[force];
 
         // Divide the force of each row among its limits.
-        let of_rows = problem.limits.partition_point(|limit| limit.row < m);
+        let of_rows = problem.limits.partition_point(|limit| limit.row() < m);
         let (limits, limits_variables) = problem.limits.split_at(of_rows);
         let (w, w_variables) = self.limit_weight.split_at(of_rows);
         let (dz, dz_variables) = step.z.split_at_mut(of_rows);
         let mut k = 0;
-        for limits in limits.chunk_by(|a, b| a.row == b.row) {
-            let force = force[limits[0].row];
+        for limits in limits.chunk_by(|a, b| a.row() == b.row()) {
+            let force = force[limits[0].row()];
             let (w, dz) = (&w[k..], &mut dz[k..]);
             if limits.len() == 2 {
                 // In terms of the force, which avoids subtracting nearly equal
@@ -315,26 +348,26 @@ impl KktSystem {
                 dz[0] = (-w[0] * force - shared) / (w[0] + w[1]);
                 dz[1] = (w[1] * force - shared) / (w[0] + w[1]);
             } else {
-                dz[0] = limits[0].sign * force;
+                dz[0] = limits[0].sign() * force;
             }
             k += limits.len();
         }
-        for (&Limit { row, sign }, (w, dz)) in zip(limits_variables, zip(w_variables, dz_variables))
-        {
-            let j = row - m;
-            *dz = w * (sign * (beta[j] * x[j]) - *dz);
+        for (limit, (w, dz)) in zip(limits_variables, zip(w_variables, dz_variables)) {
+            let j = limit.row() - m;
+            *dz = w * (limit.sign() * (beta[j] * x[j]) - *dz);
         }
         let pairs = zip(zip(&r.s, &self.s), zip(&step.z, &self.z_inverse));
         for (ds, ((r, s), (dz, z_inverse))) in zip(&mut step.s, pairs) {
             *ds = (r - s * dz) * z_inverse;
         }
-        [&step.x, &step.y, &step.z, &step.s]
+        // An infinite `Δz` gives such a `Δs`.
+        [&step.x, &step.y, &step.s]
             .into_iter()
             .all(|v| all_finite(v))
     }
 
-    /// Solves the reduced system for `rhs`. Iterative refinement repeats the
-    /// solve for the remaining error while that error falls quickly.
+    /// Solves the reduced system for `rhs`. Returns false if the solution is checked but
+    /// not accurate.
     fn solve_reduced(&mut self, problem: &ScaledProblem, checked: bool) -> bool {
         self.error.copy_from_slice(&self.rhs);
         self.apply_inverse(problem);
@@ -345,30 +378,40 @@ impl KktSystem {
         let accurate = if self.shift == 0. { 1e-8 } else { 1e-12 };
         let target = accurate * (1. + largest(&self.rhs));
         let mut error = self.remaining_error(problem);
-        for _ in 0..10 {
-            if error <= target || !error.is_finite() {
+        for k in 0..DIRECTIONS {
+            if error <= target || !error.is_finite() || !self.improve(problem, k) {
                 break;
             }
-            self.apply_inverse(problem);
-            for (new, old) in zip(&mut self.correction, &self.solution) {
-                *new += old;
-            }
-            swap(&mut self.solution, &mut self.correction);
-            let previous = replace(&mut error, self.remaining_error(problem));
-            if error > previous || error.is_nan() {
-                // `correction` holds the previous solution.
-                swap(&mut self.solution, &mut self.correction);
-                error = previous;
-                break;
-            }
-            if 5. * error > previous {
-                break;
-            }
+            error = self.remaining_error(problem);
         }
         error.is_finite() && (error <= target || self.shift > 0.)
     }
 
-    /// `correction = K⁻¹ error` for the factorized matrix `K`.
+    /// Improves the solution along direction `k`, which it finds from the error and the
+    /// earlier directions. Returns false if there is none.
+    fn improve(&mut self, problem: &ScaledProblem, k: usize) -> bool {
+        self.apply_inverse(problem);
+        let mut new = take(&mut self.directions[k]);
+        swap(&mut new.step, &mut self.correction);
+        self.multiply(problem, &new.step, &mut new.image);
+        for old in &self.directions[..k] {
+            let share = dot(&new.image, &old.image);
+            add_scaled(&mut new.image, -share, &old.image);
+            add_scaled(&mut new.step, -share, &old.step);
+        }
+        let inverse = 1. / dot(&new.image, &new.image).sqrt();
+        let found = inverse.is_finite() && inverse > 0.;
+        if found {
+            scale(&mut new.image, inverse);
+            scale(&mut new.step, inverse);
+            let length = dot(&self.error, &new.image);
+            add_scaled(&mut self.solution, length, &new.step);
+        }
+        self.directions[k] = new;
+        found
+    }
+
+    /// `correction = F⁻¹ error` for the factorized matrix `F`.
     fn apply_inverse(&mut self, problem: &ScaledProblem) {
         let n = problem.n;
         let eliminated = || {
@@ -400,12 +443,21 @@ impl KktSystem {
         }
     }
 
-    /// Sets `error = rhs - K solution` for the matrix `K` without the shift, and
-    /// returns its norm.
+    /// Sets `error = rhs - K solution` and returns its norm.
     fn remaining_error(&mut self, problem: &ScaledProblem) -> f64 {
-        let n = problem.n;
-        let (x, multipliers) = self.solution.split_at(n);
-        let (product_x, product) = self.error.split_at_mut(n);
+        let mut error = take(&mut self.error);
+        self.multiply(problem, &self.solution, &mut error);
+        for (error, rhs) in zip(&mut error, &self.rhs) {
+            *error = rhs - *error;
+        }
+        self.error = error;
+        largest(&self.error)
+    }
+
+    /// `out = K v` for the matrix without the shift.
+    fn multiply(&self, problem: &ScaledProblem, v: &[f64], out: &mut [f64]) {
+        let (x, multipliers) = v.split_at(problem.n);
+        let (product_x, product) = out.split_at_mut(problem.n);
         for (out, (d, x)) in zip(&mut *product_x, zip(&self.curvature, x)) {
             *out = d * x;
         }
@@ -424,10 +476,6 @@ impl KktSystem {
                 };
             }
         }
-        for (error, rhs) in zip(&mut self.error, &self.rhs) {
-            *error = rhs - *error;
-        }
-        largest(&self.error)
     }
 }
 
@@ -438,6 +486,41 @@ fn for_each_product(rows: &CscMatrix, mut add: impl FnMut(usize, usize, f64)) {
             for (i, vi) in rows.column(r).take_while(|&(i, _)| i <= j) {
                 add(i, j, vi * vj);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Problem, Settings};
+
+    /// `min ½ xᵀ P x` without constraints, for a diagonal `P` that is not scaled.
+    fn unconstrained(diagonal: &[f64]) -> ScaledProblem {
+        let n = diagonal.len();
+        let entries = diagonal.iter().enumerate().map(|(j, &v)| (j, j, v));
+        let p = CscMatrix::from_triplets(n, n, entries).unwrap();
+        let settings = Settings {
+            scaling_iter: 0,
+            ..Settings::default()
+        };
+        ScaledProblem::new(&Problem::new(p, vec![0.; n]), &settings).unwrap()
+    }
+
+    #[test]
+    fn refinement_removes_a_shift_that_exceeds_the_matrix() {
+        // The shift is 1e-8. Repeating `v += F⁻¹ e` would leave 0.9 of the error in the
+        // last variable each time. One direction for each distinct element is enough.
+        let diagonal = [1., 1e-8, 3e-9, 1e-9];
+        let problem = unconstrained(&diagonal);
+        let mut system = KktSystem::new(&problem, KktForm::Full, Deadline(None)).unwrap();
+        let (point, mut step) = (Point::new(&problem), Point::new(&problem));
+        assert!(system.factorize(&problem, &point, [0., 1.], true, Deadline(None)));
+        let mut r = Point::new(&problem);
+        r.x.fill(1.);
+        assert!(system.solve(&problem, &r, true, &mut step));
+        for (x, d) in zip(&step.x, diagonal) {
+            assert!((d * x - 1.).abs() < 1e-11, "{:?}", step.x);
         }
     }
 }

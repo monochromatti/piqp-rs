@@ -39,6 +39,7 @@ impl Solver {
     /// product after such a shift only serves as the target `μ` of the map.
     pub(super) fn cold_start(&mut self) -> bool {
         self.point.x.fill(0.);
+        self.point.y.fill(0.);
         self.point.s.fill(1.);
         self.point.z.fill(1.);
         let solved = self.factorized(|solver| {

@@ -3,13 +3,16 @@
 //! Eliminating a node of the graph of a matrix connects all its neighbours. An order
 //! of approximate minimum degree (AMD; Amestoy, Davis and Duff, 1996) keeps these new
 //! connections few. `faer` finds one, but its time grows with the square of the
-//! number of rows in which a variable appears.
+//! number of rows in which a variable appears. Two kinds of nodes go first instead,
+//! which leaves a smaller graph for AMD:
 //!
-//! In some problems, many rows limit the same few variables. Eliminating one of these
-//! rows connects the variables, and eliminating the others then adds nothing. All of
-//! them can go first, which leaves a smaller graph for AMD. Rows that differ from
-//! their neighbours stay in it: to eliminate all rows first would lose accuracy, as
-//! with [`KktForm::CondenseAll`](crate::KktForm::CondenseAll).
+//! - Leaves, which have one neighbour. Eliminating one connects nothing, and may turn
+//!   its neighbour into a leaf. The residual of each row of a least-squares problem is
+//!   a leaf.
+//! - Rows that limit the same few variables. Eliminating one of them connects the
+//!   variables, and eliminating the others then adds nothing. Rows that differ from
+//!   their neighbours stay: to eliminate all rows first would lose accuracy, as with
+//!   [`KktForm::CondenseAll`](crate::KktForm::CondenseAll).
 
 use crate::Error;
 use crate::sparse::CscMatrix;
@@ -21,72 +24,108 @@ use faer::sparse::linalg::amd;
 /// connections then do not outnumber those of the rows by much.
 const VARIABLES_PER_ROW: usize = 4;
 
+/// `faer` leaves a node to the end if it has more than this times `√n` neighbours. Its
+/// default of 10 is slow if there are many nodes just below that limit.
+const DENSE: f64 = 5.;
+
 /// Chooses the order for a symmetric matrix, given by its upper triangle.
 pub(super) fn elimination_order(upper: &CscMatrix) -> Result<Vec<u32>, Error> {
     let n = upper.ncols();
-    let rows = |j: usize| &upper.row_idx()[upper.col_ptr()[j]..upper.col_ptr()[j + 1]];
-    let neighbours = |j: usize| rows(j).strip_suffix(&[j]).unwrap_or(rows(j));
+    let mut order = leaves(upper);
+    let mut stays = vec![true; n];
+    order.iter().for_each(|&j| stays[j as usize] = false);
+    let nodes: Vec<usize> = (0..n).filter(|&j| stays[j]).collect();
+    let is_leaf: Vec<bool> = stays.iter().map(|stays| !stays).collect();
+    // The earlier neighbours of a node, without the leaves.
+    let neighbours = |j: usize| {
+        let rows = &upper.row_idx()[upper.col_ptr()[j]..upper.col_ptr()[j + 1]];
+        let is_leaf = &is_leaf;
+        rows.iter().copied().filter(move |&i| i != j && !is_leaf[i])
+    };
 
     // The column of a node without later neighbours holds all of them. Two such nodes
     // are not neighbours.
     let mut last = vec![true; n];
-    for j in 0..n {
-        neighbours(j).iter().for_each(|&i| last[i] = false);
+    for &j in &nodes {
+        neighbours(j).for_each(|i| last[i] = false);
     }
-    let same = |&i: &usize, &j: &usize| last[i] && last[j] && neighbours(i) == neighbours(j);
-    let nodes: Vec<usize> = (0..n).collect();
-    let (mut first, mut rest, mut edges) = (Vec::new(), Vec::new(), Vec::new());
-    for group in nodes.chunk_by(same) {
-        let around = neighbours(group[0]);
-        if group.len() > 1 && around.len() <= VARIABLES_PER_ROW * group.len() {
-            first.extend(group.iter().map(|&j| j as u32));
-            for (k, &j) in around.iter().enumerate() {
-                edges.extend(around[..k].iter().map(|&i| (i, j)));
+    let same = |&i: &usize, &j: &usize| last[i] && last[j] && neighbours(i).eq(neighbours(j));
+    let mut connected = vec![Vec::new(); n];
+    for group in nodes.chunk_by(same).filter(|group| group.len() > 1) {
+        let around: Vec<usize> = neighbours(group[0]).collect();
+        if around.len() <= VARIABLES_PER_ROW * group.len() {
+            for &j in group {
+                stays[j] = false;
+                order.push(j as u32);
             }
-        } else {
-            rest.extend(group);
+            for (k, &j) in around.iter().enumerate() {
+                connected[j].extend_from_slice(&around[..k]);
+            }
         }
-    }
-    if first.is_empty() {
-        return minimum_degree(upper);
     }
 
     // The others keep their sequence in the smaller graph.
+    let nodes: Vec<usize> = nodes.into_iter().filter(|&j| stays[j]).collect();
     let mut rank = vec![0; n];
-    for (k, &j) in rest.iter().enumerate() {
-        rank[j] = k;
-        edges.extend(neighbours(j).iter().map(|&i| (i, j)));
+    let (mut col_ptr, mut row_idx, mut column) = (vec![0], Vec::new(), Vec::new());
+    for (k, &j) in nodes.iter().enumerate() {
+        rank[j] = k as u32;
+        column.clear();
+        column.extend(neighbours(j).filter(|&i| stays[i]).map(|i| rank[i]));
+        column.extend(connected[j].iter().map(|&i| rank[i]));
+        column.sort_unstable();
+        column.dedup();
+        row_idx.extend_from_slice(&column);
+        col_ptr.push(row_idx.len() as u32);
     }
-    for (i, j) in &mut edges {
-        (*i, *j) = (rank[*i], rank[*j]);
-    }
-    let (graph, _) = CscMatrix::from_places(rest.len(), rest.len(), edges);
-    first.extend(
-        minimum_degree(&graph)?
-            .iter()
-            .map(|&k| rest[k as usize] as u32),
-    );
-    Ok(first)
+    let rest = minimum_degree(&col_ptr, &row_idx)?;
+    order.extend(rest.iter().map(|&k| nodes[k as usize] as u32));
+    Ok(order)
 }
 
-/// The order of approximate minimum degree for a graph, given by one direction of
-/// each edge. Entries on the diagonal do not matter.
-fn minimum_degree(graph: &CscMatrix) -> Result<Vec<u32>, Error> {
-    let n = graph.ncols();
-    let narrow = |v: &[usize]| -> Vec<u32> { v.iter().map(|&i| i as u32).collect() };
-    let (col_ptr, row_idx) = (narrow(graph.col_ptr()), narrow(graph.row_idx()));
-    let pattern = SymbolicSparseColMatRef::new_checked(n, n, &col_ptr, None, &row_idx);
+/// The nodes that have at most one neighbour when all before them are gone.
+fn leaves(upper: &CscMatrix) -> Vec<u32> {
+    // The exclusive or of the neighbours of a node with one neighbour is that one.
+    let mut neighbours = vec![(0u32, 0u32); upper.ncols()];
+    for (i, j, _) in upper.entries().filter(|&(i, j, _)| i != j) {
+        for (node, other) in [(i, j), (j, i)] {
+            neighbours[node].0 += 1;
+            neighbours[node].1 ^= other as u32;
+        }
+    }
+    let is_leaf = |&j: &u32| neighbours[j as usize].0 <= 1;
+    let mut leaves: Vec<u32> = (0..upper.ncols() as u32).filter(is_leaf).collect();
+    let mut k = 0;
+    while k < leaves.len() {
+        let j = leaves[k];
+        k += 1;
+        // The neighbour of a leaf may have left before it.
+        if let (1, i) = neighbours[j as usize] {
+            let (count, others) = &mut neighbours[i as usize];
+            *count -= 1;
+            *others ^= j;
+            if *count == 1 {
+                leaves.push(i);
+            }
+        }
+    }
+    leaves
+}
+
+/// The order of approximate minimum degree for a graph, given by the earlier
+/// neighbours of each node.
+fn minimum_degree(col_ptr: &[u32], row_idx: &[u32]) -> Result<Vec<u32>, Error> {
+    let n = col_ptr.len() - 1;
+    let pattern = SymbolicSparseColMatRef::new_checked(n, n, col_ptr, None, row_idx);
     let mut work = MemBuffer::new(amd::order_scratch::<u32>(n, row_idx.len()));
     let (mut order, mut inverse) = (vec![0; n], vec![0; n]);
+    let control = amd::Control {
+        dense: DENSE,
+        ..Default::default()
+    };
     let stack = MemStack::new(&mut work);
-    amd::order(
-        &mut order,
-        &mut inverse,
-        pattern,
-        amd::Control::default(),
-        stack,
-    )
-    .map_err(|error| Error::Factorization(error.to_string()))?;
+    amd::order(&mut order, &mut inverse, pattern, control, stack)
+        .map_err(|error| Error::Factorization(error.to_string()))?;
     Ok(order)
 }
 
@@ -108,16 +147,21 @@ mod tests {
         assert!(order(0, &[]).is_empty());
         order(3, &[]);
         order(4, &[(0, 0), (0, 1), (1, 1), (0, 3), (2, 3)]);
-        // All nodes but one go first.
-        order(4, &[(0, 1), (0, 2), (0, 3)]);
+    }
+
+    #[test]
+    fn leaves_go_first() {
+        // Without its leaves 0 and 1, node 2 is a leaf of the triangle 3, 4, 5.
+        let edges = [(0, 2), (1, 2), (2, 3), (3, 4), (3, 5), (4, 5)];
+        assert_eq!(order(6, &edges)[..3], [0, 1, 2]);
     }
 
     #[test]
     fn repeated_rows_go_first() {
-        // Rows 5 and 6 limit the variables 0 to 3, and row 4 also limits none.
+        // Rows 5 and 6 limit the variables 0 to 3, and row 4 limits none.
         let rows = |r| (0..4).map(move |j| (j, r));
         let edges: Vec<_> = rows(5).chain(rows(6)).collect();
-        assert_eq!(order(7, &edges)[..2], [5, 6]);
+        assert_eq!(order(7, &edges)[..3], [4, 5, 6]);
         // One row alone is left to AMD, which starts with the variables.
         assert_ne!(order(5, &rows(4).collect::<Vec<_>>())[0], 4);
     }

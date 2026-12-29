@@ -536,13 +536,62 @@ fn a_solve_ends_at_its_deadline_and_can_go_on_later() {
         deadline: Some(Instant::now()),
         ..settings
     };
-    let mut solver = Solver::new(&problem, expired).unwrap();
+    let mut solver = Solver::new(&problem, settings).unwrap();
+    solver.set_settings(expired).unwrap();
     let solution = solver.solve();
     assert_eq!(solution.status, Status::TimeLimit);
     assert_eq!(solution.info.iterations, 0);
 
     // The point where a solve was stopped is no starting point for the next one.
     solver.set_settings(settings).unwrap();
+    assert_eq!(*solver.solve(), solve(&problem, KktForm::Full));
+}
+
+#[test]
+fn a_solve_without_time_keeps_nothing_of_the_last_one() {
+    let problem = mixed(1, 20);
+    let expired = Settings {
+        deadline: Some(Instant::now()),
+        ..Settings::default()
+    };
+    let mut fresh = Solver::new(&problem, Settings::default()).unwrap();
+    let mut used = Solver::new(&problem, Settings::default()).unwrap();
+    assert!(used.solve().y.iter().any(|y| *y != 0.));
+    fresh.set_settings(expired).unwrap();
+    used.set_settings(expired).unwrap();
+    assert_eq!(*used.solve(), *fresh.solve());
+}
+
+#[test]
+fn a_setup_ends_at_its_deadline() {
+    let expired = Settings {
+        deadline: Some(Instant::now()),
+        ..Settings::default()
+    };
+    let solver = Solver::new(&mixed(1, 20), expired);
+    assert_eq!(solver.err(), Some(Error::TimeLimit));
+}
+
+#[test]
+fn a_deadline_applies_to_the_first_linear_system() {
+    // A dense objective, whose minimum has equal variables.
+    let n = 150;
+    let entries = (0..n * n).map(|k| (k / n, k % n, if k / n == k % n { 2. } else { 1. }));
+    let p = CscMatrix::from_triplets(n, n, entries).unwrap();
+    let problem = Problem::new(p, vec![-1.; n]);
+    let mut solver = Solver::new(&problem, Settings::default()).unwrap();
+    let expired = Settings {
+        deadline: Some(Instant::now()),
+        ..Settings::default()
+    };
+    solver.set_settings(expired).unwrap();
+    let solution = solver.solve();
+    assert_eq!(solution.status, Status::TimeLimit);
+    // Even the first linear system, which would give the starting point, is not solved.
+    assert_eq!(solution.x, vec![0.; n]);
+    assert_eq!(solution.info.dual_residual, 1.);
+
+    solver.set_settings(Settings::default()).unwrap();
     assert_eq!(*solver.solve(), solve(&problem, KktForm::Full));
 }
 

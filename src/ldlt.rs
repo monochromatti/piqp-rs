@@ -1,4 +1,4 @@
-//! Sparse `L D Lᵀ` factorization with a fixed pivot order.
+//! Sparse `L D Lᵀ` factorization with a fixed order of elimination.
 //!
 //! The matrices of the solver are symmetric quasi-definite: positive definite
 //! in the variables and negative definite in the multipliers. Such a matrix has
@@ -6,158 +6,66 @@
 //! (Vanderbei, 1995), so one fill-reducing order, chosen from the pattern, serves
 //! all iterations.
 //!
-//! `faer` finds the pattern of `L`. Where the fill is large, it also factorizes, in
-//! dense blocks. A factor with few entries in each column has no such blocks, and
-//! [`SparseFactors`] handles it with less effort for each entry.
+//! The columns of `L` are divided into blocks. [`pattern`] decides which columns share
+//! one, [`dense`] eliminates the columns of a block, and [`factor`] takes the blocks in
+//! turn and changes the later ones. A single column is a block of width one.
 
+mod dense;
+mod factor;
 mod order;
-mod sparse;
+mod pattern;
 
 use crate::Error;
+use crate::settings::Deadline;
 use crate::sparse::CscMatrix;
-use faer::dyn_stack::{MemBuffer, MemStack};
-use faer::perm::PermRef;
-use faer::sparse::linalg::cholesky::{
-    LdltRef, SymbolicCholesky, SymbolicCholeskyRaw, SymmetricOrdering, factorize_symbolic_cholesky,
-};
-use faer::sparse::{SparseColMatRef, SymbolicSparseColMatRef};
-use faer::{Conj, MatMut, Par, Side, Spec};
+use factor::Factor;
 use order::elimination_order;
-use sparse::SparseFactors;
+use pattern::Pattern;
 
 /// A symmetric matrix of fixed pattern and its factors.
-pub(crate) enum Ldlt {
-    Sparse(SparseFactors),
-    Blocks(Box<BlockFactors>),
-}
+pub(crate) struct Ldlt(Factor);
 
 impl Ldlt {
     /// Orders and analyses the pattern of a symmetric matrix, given by its
     /// upper triangle, and allocates all memory. Also returns the place of each
     /// entry of the pattern among the [values](Self::values_mut).
-    pub fn new(upper: &CscMatrix) -> Result<(Self, Vec<u32>), Error> {
-        let failed = |error: String| Error::Factorization(error);
-        let size = upper.ncols();
+    pub fn new(upper: &CscMatrix, deadline: Deadline) -> Result<(Self, Vec<u32>), Error> {
         if u32::try_from(upper.nnz()).is_err() {
-            return Err(failed("the matrix has more than 2³² entries".into()));
+            let message = "the matrix has more than 2³² entries";
+            return Err(Error::Factorization(message.into()));
         }
-        let narrow = |v: &[usize]| -> Vec<u32> { v.iter().map(|&i| i as u32).collect() };
-        let (col_ptr, row_idx) = (narrow(upper.col_ptr()), narrow(upper.row_idx()));
-        let pattern = SymbolicSparseColMatRef::new_checked(size, size, &col_ptr, None, &row_idx);
+        deadline.check()?;
         let order = elimination_order(upper)?;
-        let mut inverse = vec![0; size];
-        for (new, &old) in order.iter().enumerate() {
-            inverse[old as usize] = new as u32;
-        }
-        let analysis = factorize_symbolic_cholesky(
-            pattern,
-            Side::Upper,
-            SymmetricOrdering::Custom(PermRef::new_checked(&order, &inverse, size)),
-            Default::default(),
-        )
-        .map_err(|error| failed(error.to_string()))?;
-        if let SymbolicCholeskyRaw::Simplicial(factor) = analysis.raw() {
-            let factors = SparseFactors::new(&order, factor.col_ptr(), factor.row_idx());
-            let places = factors.places(upper.entries().map(|(i, j, _)| (i, j)));
-            return Ok((Self::Sparse(factors), places));
-        }
-        let places = (0..row_idx.len() as u32).collect();
-        let factors = BlockFactors::new(size, col_ptr, row_idx, analysis);
-        Ok((Self::Blocks(Box::new(factors)), places))
+        deadline.check()?;
+        let pattern = Pattern::new(upper, &order);
+        deadline.check()?;
+        let entries = upper.entries().map(|(i, j, _)| (i, j));
+        let (factor, places) = Factor::new(pattern, entries)?;
+        Ok((Self(factor), places))
     }
 
     /// The values to factorize next. All must be set, and those that are no place of
     /// an entry must be zero, because the factors replace them.
     pub fn values_mut(&mut self) -> &mut [f64] {
-        match self {
-            Self::Sparse(factors) => factors.values_mut(),
-            Self::Blocks(factors) => &mut factors.values,
-        }
+        self.0.values_mut()
     }
 
-    /// Computes `L` and `D` from the values. Returns false if a pivot is zero.
-    pub fn factorize(&mut self) -> bool {
-        match self {
-            Self::Sparse(factors) => factors.factorize(),
-            Self::Blocks(factors) => factors.factorize(),
-        }
+    /// Computes `L` and `D` from the values. Returns false if a pivot is zero or
+    /// the deadline passes.
+    pub fn factorize(&mut self, deadline: Deadline) -> bool {
+        self.0.factorize(deadline)
     }
 
     /// Replaces the right-hand side `b` by the solution.
     pub fn solve(&mut self, b: &mut [f64]) {
-        match self {
-            Self::Sparse(factors) => factors.solve(b),
-            Self::Blocks(factors) => factors.solve(b),
-        }
-    }
-}
-
-/// Factorization by `faer`.
-pub(crate) struct BlockFactors {
-    size: usize,
-    /// The upper triangle by columns.
-    col_ptr: Vec<u32>,
-    row_idx: Vec<u32>,
-    values: Vec<f64>,
-    analysis: SymbolicCholesky<u32>,
-    factor: Vec<f64>,
-    work: MemBuffer,
-}
-
-impl BlockFactors {
-    fn new(
-        size: usize,
-        col_ptr: Vec<u32>,
-        row_idx: Vec<u32>,
-        analysis: SymbolicCholesky<u32>,
-    ) -> Self {
-        let work = analysis
-            .factorize_numeric_ldlt_scratch::<f64>(Par::Seq, Spec::default())
-            .or(analysis.solve_in_place_scratch::<f64>(1, Par::Seq));
-        Self {
-            size,
-            values: vec![0.; row_idx.len()],
-            factor: vec![0.; analysis.len_val()],
-            work: MemBuffer::new(work),
-            col_ptr,
-            row_idx,
-            analysis,
-        }
-    }
-
-    fn factorize(&mut self) -> bool {
-        let (n, stack) = (self.size, MemStack::new(&mut self.work));
-        let pattern =
-            SymbolicSparseColMatRef::new_checked(n, n, &self.col_ptr, None, &self.row_idx);
-        let matrix = SparseColMatRef::new(pattern, &self.values);
-        self.analysis
-            .factorize_numeric_ldlt(
-                &mut self.factor,
-                matrix,
-                Side::Upper,
-                Default::default(),
-                Par::Seq,
-                stack,
-                Spec::default(),
-            )
-            .is_ok()
-    }
-
-    fn solve(&mut self, b: &mut [f64]) {
-        let b = MatMut::from_column_major_slice_mut(b, self.size, 1);
-        let stack = MemStack::new(&mut self.work);
-        LdltRef::new(&self.analysis, &self.factor).solve_in_place_with_conj(
-            Conj::No,
-            b,
-            Par::Seq,
-            stack,
-        );
+        self.0.solve(b);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     /// A quasi-definite matrix from a cheap deterministic sequence.
     fn sample(n: usize, negative: usize) -> CscMatrix {
@@ -209,7 +117,7 @@ mod tests {
         for (&place, v) in places.iter().zip(entries) {
             values[place as usize] = *v;
         }
-        factors.factorize()
+        factors.factorize(Deadline(None))
     }
 
     #[test]
@@ -217,16 +125,15 @@ mod tests {
         // The first columns of the last factor are long and have gaps: they contain
         // every second of the later rows, and the later columns contain all.
         let gaps = shifted_graph(100, |i, j| i >= 5 || (j >= 5 && j % 2 == 0));
-        for (matrix, blocks) in [
-            (sample(1, 0), false),
-            (sample(12, 5), false),
-            (sample(60, 25), false),
-            (sample(400, 150), true),
-            (gaps, false),
+        for matrix in [
+            sample(1, 0),
+            sample(12, 5),
+            sample(60, 25),
+            sample(400, 150),
+            gaps,
         ] {
             let n = matrix.ncols();
-            let (mut factors, places) = Ldlt::new(&matrix).unwrap();
-            assert_eq!(matches!(factors, Ldlt::Blocks(_)), blocks);
+            let (mut factors, places) = Ldlt::new(&matrix, Deadline(None)).unwrap();
             assert!(factorize(&mut factors, &places, matrix.values()));
             let b: Vec<f64> = (0..n).map(|i| (i as f64).sin()).collect();
             let mut x = b.clone();
@@ -240,7 +147,7 @@ mod tests {
     #[test]
     fn refactorization_uses_the_new_values() {
         let mut matrix = sample(30, 10);
-        let (mut factors, places) = Ldlt::new(&matrix).unwrap();
+        let (mut factors, places) = Ldlt::new(&matrix, Deadline(None)).unwrap();
         assert!(factorize(&mut factors, &places, matrix.values()));
         for (k, v) in matrix.values_mut().iter_mut().enumerate() {
             *v *= 1. + 0.1 * (k as f64).cos();
@@ -254,10 +161,17 @@ mod tests {
     }
 
     #[test]
+    fn the_analysis_ends_at_the_deadline() {
+        let expired = Deadline(Some(Instant::now()));
+        let result = Ldlt::new(&sample(12, 5), expired);
+        assert_eq!(result.err(), Some(Error::TimeLimit));
+    }
+
+    #[test]
     fn a_zero_pivot_is_reported_and_leaves_the_storage_usable() {
         // [1 1; 1 1] is singular, [1 1; 1 3] is not.
         let matrix = CscMatrix::from_rows(&[[1., 1.], [0., 1.]]);
-        let (mut factors, places) = Ldlt::new(&matrix).unwrap();
+        let (mut factors, places) = Ldlt::new(&matrix, Deadline(None)).unwrap();
         assert!(!factorize(&mut factors, &places, &[1., 1., 1.]));
         assert!(factorize(&mut factors, &places, &[1., 1., 3.]));
         let mut x = vec![3., 5.];

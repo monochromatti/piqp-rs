@@ -28,7 +28,7 @@ where $P$ is positive semidefinite. $P = 0$ gives a linear program.
 
 - **Pure Rust.** There are no bindings to C or C++, and the crate contains no
   `unsafe` code. [`faer`](https://crates.io/crates/faer) orders the sparse
-  matrices and factorizes those with much fill.
+  matrices and multiplies dense blocks.
 - **High accuracy.** The default settings ask for errors near $10^{-8}$.
 - **Robust.** Constraints may be linearly dependent, and all 138 problems of the
   Maros–Mészáros test set are solved with the default settings.
@@ -150,7 +150,7 @@ iterations and the time per period, including the update:
 | `eps_abs`, `eps_rel` | `1e-8`, `1e-9` | Error allowed in the constraints and the gradient. |
 | `eps_gap_abs`, `eps_gap_rel` | `1e-8`, `1e-9` | Difference allowed between the primal and dual objectives. |
 | `max_iter` | `250` | Iterations before giving up. |
-| `deadline` | `None` | When to give up, checked before each iteration. |
+| `deadline` | `None` | When to give up, checked during setup, iterations and long factorizations. |
 | `warm_start` | `false` | Whether `solve` starts from the last solution. |
 | `kkt_form` | `Full` | Which multipliers are eliminated from the linear systems. |
 
@@ -166,7 +166,7 @@ The comparison uses the [C++ solver](https://github.com/PREDICT-EPFL/piqp), vers
 | Test set | Problems | Solved | Solved by C++ | Time relative to C++ |
 | --- | ---: | ---: | ---: | ---: |
 | Maros–Mészáros (quadratic) | 138 | **138** | **138** | 0.83 |
-| Netlib (linear) | 94 | **88** | 86 | 0.88 |
+| Netlib (linear) | 94 | **91** | 86 | 0.88 |
 
 The last column is the geometric mean over the problems that both solve. Problems
 that take the C++ solver less than 10 ms take about as long here. Large problems
@@ -186,14 +186,15 @@ with much fill in the factorization are often much faster:
 - All 138 quadratic objectives agree with the C++ solver to a relative $10^{-6}$. On
   the linear programs 80bau3b, finnis, pilot and stair the two differ, and
   piqp-rs agrees with the HiGHS solver.
-- The linear programs bnl2, greenbea, perold, pilot-ja, pilot-we and pilot87 reach
-  the iteration limit.
+- The linear programs greenbea, pilot-ja and pilot87 reach the iteration limit.
 - Rounding errors decide the number of iterations of a few hard problems, and
-  whether they are solved at all. When `tau` changes by up to 0.0015, 88 or 89
-  linear programs are solved, but not always the same ones.
-- Of the 29 infeasible Netlib problems, 26 are recognized as infeasible and two,
-  cplex1 and gran, as unbounded. The problem cplex2 reaches the iteration limit. The
-  C++ solver gives the same answers, except that gran reaches the limit.
+  whether they are solved at all. When `tau` changes by up to 0.0015, 88 to 91
+  linear programs are solved, but not always the same ones. Of the quadratic
+  programs, BOYD2 is the most sensitive: it takes 82 to 161 iterations.
+- Of the 29 infeasible Netlib problems, 26 are recognized as infeasible and one,
+  cplex1, as unbounded. The problems cplex2 and gran reach the iteration limit. The
+  C++ solver gives the same answers. With a slightly different `tau`, gosh sometimes
+  reaches the limit too, and gran is sometimes called unbounded.
 - Times were measured once and depend on the machine.
   [CONTRIBUTING.md](CONTRIBUTING.md#benchmarks) shows how to repeat them.
 
@@ -220,7 +221,7 @@ The implementation differs from the paper in these points:
 - Steps cover up to 0.99 of the distance to a limit instead of 0.995, and the
   proximal weights shrink faster when an error stalls.
 - If a linear system is solved inaccurately, it is factorized with a small
-  shift, and iterative refinement removes the effect.
+  shift, and conjugate residuals remove the effect.
 
 ### Limitations
 

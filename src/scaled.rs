@@ -31,8 +31,19 @@ use std::iter::zip;
 /// One finite limit of a row.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Limit {
-    pub row: usize,
-    pub sign: f64,
+    // Every step reads all limits several times, so they are small.
+    row: u32,
+    sign: f32,
+}
+
+impl Limit {
+    pub fn row(&self) -> usize {
+        self.row as usize
+    }
+
+    pub fn sign(&self) -> f64 {
+        f64::from(self.sign)
+    }
 }
 
 /// An iterate, a residual or a step.
@@ -124,6 +135,10 @@ impl ScaledProblem {
     pub fn new(problem: &Problem, settings: &Settings) -> Result<Self, Error> {
         problem.validate()?;
         let (n, p, m) = (problem.c.len(), problem.b.len(), problem.h_lower.len());
+        if u32::try_from(m + n).is_err() {
+            let message = "the problem has more than 2³² rows and variables";
+            return Err(Error::Factorization(message.into()));
+        }
         let (at, a_position) = problem.a.transposed_pattern();
         let (gt, g_position) = problem.g.transposed_pattern();
         let limits = || Vec::with_capacity(2 * (m + n));
@@ -228,8 +243,9 @@ impl ScaledProblem {
             let inverse = 1. / f;
             for (sign, value) in [(-1., lower), (1., upper)] {
                 if value.abs() < INFINITE {
+                    let row = row as u32;
                     self.limits.push(Limit { row, sign });
-                    self.h.push(sign * value * f);
+                    self.h.push(f64::from(sign) * value * f);
                     self.limit_f.push(*f);
                     self.limit_f_inverse.push(inverse);
                 }
@@ -307,14 +323,16 @@ impl ScaledProblem {
 
     /// `H x`, one value for each limit, from the values of the rows.
     pub fn limit_values(&self, rows: &[f64]) -> impl Iterator<Item = f64> {
-        self.limits.iter().map(|limit| limit.sign * rows[limit.row])
+        self.limits
+            .iter()
+            .map(|limit| limit.sign() * rows[limit.row()])
     }
 
     /// The net force of the limits of each row.
     fn set_row_forces(&self, z: &[f64], out: &mut [f64]) {
         out.fill(0.);
         for (limit, z) in zip(&self.limits, z) {
-            out[limit.row] += limit.sign * z;
+            out[limit.row()] += limit.sign() * z;
         }
     }
 
@@ -360,7 +378,7 @@ impl ScaledProblem {
         ];
         for (out, limit) in zip(&mut out.z, &self.limits) {
             let (block, i) = self.place(limit);
-            *out = z[block][i].max(0.) * self.gamma / self.f[limit.row];
+            *out = z[block][i].max(0.) * self.gamma / self.f[limit.row()];
         }
     }
 
@@ -388,16 +406,16 @@ impl ScaledProblem {
         z.iter_mut().for_each(|z| z.fill(0.));
         for (value, limit) in zip(&point.z, &self.limits) {
             let (block, i) = self.place(limit);
-            z[block][i] = value * self.f[limit.row] / self.gamma;
+            z[block][i] = value * self.f[limit.row()] / self.gamma;
         }
     }
 
     /// Which of `[z_lower, z_upper, x_lower_z, x_upper_z]` holds the multiplier of a
     /// limit, and where.
     fn place(&self, limit: &Limit) -> (usize, usize) {
-        let upper = usize::from(limit.sign > 0.);
-        match limit.row.checked_sub(self.m) {
-            None => (upper, limit.row),
+        let upper = usize::from(limit.sign() > 0.);
+        match limit.row().checked_sub(self.m) {
+            None => (upper, limit.row()),
             Some(j) => (2 + upper, j),
         }
     }

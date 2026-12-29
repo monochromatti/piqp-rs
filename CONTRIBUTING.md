@@ -30,9 +30,11 @@ The public API is re-exported from `lib.rs`. The implementation is under `src`:
 | `solver` | The iterations. |
 | `solver::start` | The starting point, cold or from a guess. |
 | `kkt` | The linear system of a step and its reduction to a sparse matrix. |
-| `ldlt` | Sparse factorization, by `faer` where there is much fill. |
+| `ldlt` | Sparse factorization in blocks of columns. |
 | `ldlt::order` | The elimination order. |
-| `ldlt::sparse` | Factorization where there is little fill. |
+| `ldlt::pattern` | Which columns share a block. |
+| `ldlt::dense` | The operations on one block. |
+| `ldlt::factor` | The sequence of the blocks and their effect on each other. |
 | `vector` | Products, norms and step lengths of vectors. |
 
 Each module states its equations in the header. A change to an equation changes
