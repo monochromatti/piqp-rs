@@ -74,6 +74,20 @@ pub(crate) fn subtract(out: &mut [f64], a: &[f64], b: &[f64]) {
     }
 }
 
+/// `out += factor * v`.
+pub(crate) fn add_scaled(out: &mut [f64], factor: f64, v: &[f64]) {
+    for (out, v) in zip(out, v) {
+        *out += factor * v;
+    }
+}
+
+/// `v *= factor`.
+pub(crate) fn scale(v: &mut [f64], factor: f64) {
+    for v in v {
+        *v *= factor;
+    }
+}
+
 /// `v *= factors`, element by element.
 pub(crate) fn multiply(v: &mut [f64], factors: &[f64]) {
     for (v, factor) in zip(v, factors) {
