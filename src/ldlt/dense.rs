@@ -66,12 +66,13 @@ fn subtract_scaled(out: &mut [f64], factor: f64, v: &[f64]) {
     }
 }
 
-/// Eliminates the columns of a block. Returns false if a pivot is zero or not finite, or
-/// if the deadline passes.
+/// Eliminates the columns of a block, after adding `shift` to the size of each pivot.
+/// Returns false if a pivot is zero or not finite, or if the deadline passes.
 pub(super) fn eliminate(
     block: &mut [f64],
     width: usize,
     height: usize,
+    shift: f64,
     scaled: &mut [f64],
     work: &mut [f64],
     deadline: Deadline,
@@ -93,19 +94,25 @@ pub(super) fn eliminate(
                 }
             }
         }
-        regular &= eliminate_panel(block, height, start, end);
+        regular &= eliminate_panel(block, height, shift, start, end);
     }
     regular
 }
 
 /// Eliminates the columns from `start` to `end`, which the earlier ones have changed.
 #[inline(always)]
-pub(super) fn eliminate_panel(block: &mut [f64], height: usize, start: usize, end: usize) -> bool {
+pub(super) fn eliminate_panel(
+    block: &mut [f64],
+    height: usize,
+    shift: f64,
+    start: usize,
+    end: usize,
+) -> bool {
     let mut regular = true;
     for j in start..end {
         let (left, right) = block.split_at_mut((j + 1) * height);
         let column = &mut left[j * height..];
-        let inverse = 1. / column[j];
+        let inverse = 1. / (column[j] + shift.copysign(column[j]));
         regular &= inverse.is_finite() && inverse != 0.;
         for (k, changed) in (j + 1..end).zip(right.chunks_exact_mut(height)) {
             subtract_scaled(&mut changed[k..], column[k] * inverse, &column[k..]);

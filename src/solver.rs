@@ -91,6 +91,8 @@ struct State {
     stalled: [usize; 2],
     /// Whether linear solves are refined.
     refine: bool,
+    /// Inaccurate steps since the last one that reduced an error or `μ`.
+    idle: usize,
     quality: Quality,
 }
 
@@ -103,6 +105,7 @@ impl State {
             centered: [false; 2],
             stalled: [0; 2],
             refine: settings.always_refine,
+            idle: 0,
             quality: Quality::default(),
         }
     }
@@ -127,6 +130,21 @@ impl State {
             };
             self.weights[i] = ((1. - share * decrease) * self.weights[i]).max(self.floor);
             self.stalled[i] += usize::from(!progress[i]);
+        }
+    }
+
+    /// Brings the terms back to their usual strength if they became very weak and
+    /// inaccurate steps lead nowhere.
+    fn leave_standstill(&mut self, progress: bool, accurate: bool, usual_floor: f64) {
+        if progress {
+            self.idle = 0;
+        } else if !accurate {
+            self.idle += 1;
+        }
+        if self.idle >= IDLE_STEPS && self.floor < usual_floor {
+            self.floor = usual_floor;
+            self.stalled = [0; 2];
+            self.idle = 0;
         }
     }
 
@@ -158,6 +176,8 @@ const PROGRESS: f64 = 0.95;
 const FAR_FROM_CENTER: f64 = 0.9;
 /// Steps without a new center before the proximal terms may become very weak.
 const STALLED_STEPS: usize = 7;
+/// Inaccurate steps without progress before very weak proximal terms become stronger.
+const IDLE_STEPS: usize = 5;
 /// A warm-started solve is stuck when the products `s z` add up to no more than
 /// this share of the duality gap allowed.
 const STUCK: f64 = 1e-6;
@@ -360,6 +380,10 @@ impl Solver {
             let weakest = self.state.weights.map(|v| v == settings.reg_min_stalled);
             let progress = [0, 1].map(|i| fell[i] || accurate[i] || weakest[i]);
             let near = near.map(|near| near || step < 5);
+            let moved = fell != [false; 2] || now.mu < PROGRESS * mu;
+            let accurate_step = self.kkt.is_accurate();
+            self.state
+                .leave_standstill(moved, accurate_step, settings.reg_min);
             self.state.weaken(progress, near, mu);
             self.recenter(progress);
             if progress != [true; 2] {

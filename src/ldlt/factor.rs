@@ -199,8 +199,9 @@ impl Factor {
         &mut self.values
     }
 
-    /// Returns false if a pivot is zero or not finite, or if the deadline passes.
-    pub fn factorize(&mut self, deadline: Deadline) -> bool {
+    /// Adds `shift` to the size of each pivot. Returns false if one is zero or not finite,
+    /// or if the deadline passes.
+    pub fn factorize(&mut self, shift: f64, deadline: Deadline) -> bool {
         let Self {
             runs,
             targets,
@@ -213,8 +214,8 @@ impl Factor {
         runs.iter().all(|run| {
             with_shape!(
                 run,
-                eliminate(values, targets, places, deadline),
-                run.eliminate_wide(values, targets, places, [scaled, work], deadline)
+                eliminate(values, targets, places, shift, deadline),
+                run.eliminate_wide(values, targets, places, shift, [scaled, work], deadline)
             )
         })
     }
@@ -287,6 +288,7 @@ impl Run {
         values: &mut [f64],
         targets: &[Target],
         places: &[u32],
+        shift: f64,
         deadline: Deadline,
     ) -> bool {
         let height = W + length;
@@ -297,7 +299,7 @@ impl Run {
             }
             let end = start.entries + W * height;
             let (block, later) = values[start.entries..].split_at_mut(W * height);
-            regular &= dense::eliminate_panel(block, height, 0, W);
+            regular &= dense::eliminate_panel(block, height, shift, 0, W);
             let targets = &targets[start.rows..][..length];
             for b in 0..length {
                 let u = columns::<W>(&block[W + b..], height, length - b);
@@ -316,6 +318,7 @@ impl Run {
         values: &mut [f64],
         targets: &[Target],
         places: &[u32],
+        shift: f64,
         [scaled, work]: [&mut [f64]; 2],
         deadline: Deadline,
     ) -> bool {
@@ -325,7 +328,7 @@ impl Run {
         for start in self.starts() {
             let end = start.entries + width * height;
             let (block, later) = values[start.entries..].split_at_mut(width * height);
-            regular &= dense::eliminate(block, width, height, scaled, work, deadline);
+            regular &= dense::eliminate(block, width, height, shift, scaled, work, deadline);
             let targets = &targets[start.rows..][..length];
             for (group, targets) in targets.chunks(TARGETS).enumerate() {
                 if length >= LONG && deadline.passed() {
@@ -466,10 +469,10 @@ mod tests {
         let short = [10; 13];
         let after = |width| [&[width][..], &short].concat();
         for widths in [after(1), after(10), vec![40]] {
-            assert!(!full(&widths).factorize(expired), "{widths:?}");
+            assert!(!full(&widths).factorize(0., expired), "{widths:?}");
 
             let mut factor = full(&widths);
-            assert!(factor.factorize(Deadline(None)));
+            assert!(factor.factorize(0., Deadline(None)));
             // The sum of each row is `2 n`.
             let n = factor.x.len();
             let mut x = vec![2. * n as f64; n];
@@ -477,6 +480,6 @@ mod tests {
             assert!(x.iter().all(|x| (x - 1.).abs() < 1e-13), "{widths:?}");
         }
         // Short ones do not look at it.
-        assert!(full(&short[1..]).factorize(expired));
+        assert!(full(&short[1..]).factorize(0., expired));
     }
 }

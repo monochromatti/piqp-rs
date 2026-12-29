@@ -35,7 +35,7 @@
 //! `x`.
 //!
 //! The factors belong to a matrix `F` that differs from the system matrix `K` by rounding
-//! errors and sometimes by a shift of the diagonal. Generalized conjugate residuals
+//! errors and sometimes by a shift of the pivots. Generalized conjugate residuals
 //! (Eisenstat, Elman and Schultz, 1983) remove the difference. Each step improves the
 //! solution `v` with the error `e = b - K v` along one direction,
 //!
@@ -94,6 +94,10 @@ struct Block {
     products: Vec<f64>,
 }
 
+/// The error of an accurate solution, relative to the right-hand side.
+const ACCURATE: f64 = 1e-8;
+/// The error at which refinement ends.
+const REFINED: f64 = 1e-12;
 /// The largest number of directions along which a solution is improved.
 const DIRECTIONS: usize = 5;
 
@@ -113,9 +117,10 @@ pub(crate) struct KktSystem {
     blocks: [Block; 2],
     /// `ρ + β² d` for each variable.
     curvature: Vec<f64>,
-    /// Added to every diagonal element of the factorized matrix, in the
-    /// direction of its sign. Refinement removes its effect.
+    /// Added to the size of every pivot. Refinement removes its effect.
     shift: f64,
+    /// Whether the error of the last checked solution is small.
+    accurate: bool,
 
     /// `w` for each limit, and `d` and `t` for each row.
     limit_weight: Vec<f64>,
@@ -183,6 +188,7 @@ impl KktSystem {
             ],
             curvature: vec![0.; n],
             shift: 0.,
+            accurate: true,
             limit_weight: Vec::with_capacity(limits),
             row_weight: vec![0.; m + n],
             row_load: vec![0.; m + n],
@@ -217,8 +223,8 @@ impl KktSystem {
         }
     }
 
-    /// Factorizes the matrix at a point. With `shifted`, a small multiple of the
-    /// identity makes the pivots safer, and `solve` refines its solutions.
+    /// Factorizes the matrix at a point. With `shifted`, a small shift makes the
+    /// pivots safer, and `solve` refines its solutions.
     /// Returns false if a pivot vanishes or the deadline passes.
     pub fn factorize(
         &mut self,
@@ -263,7 +269,7 @@ impl KktSystem {
         }
         let (variables, multipliers) = self.diagonal.split_at(problem.n);
         for (&place, curvature) in zip(variables, &self.curvature) {
-            matrix[place as usize] += curvature + self.shift;
+            matrix[place as usize] += curvature;
         }
         for (block, rows) in zip(&self.blocks, [&problem.at, &problem.gt]) {
             if block.eliminated {
@@ -281,7 +287,7 @@ impl KktSystem {
                 }
                 let diagonal = &multipliers[block.range.clone()];
                 for (r, (&place, c)) in zip(diagonal, &block.compliance).enumerate() {
-                    matrix[place as usize] = -(c + self.shift);
+                    matrix[place as usize] = -c;
                     if c.is_infinite() {
                         // A row without limits is not part of the system: it becomes
                         // `-ν = 0`.
@@ -293,7 +299,7 @@ impl KktSystem {
                 }
             }
         }
-        self.factors.factorize(deadline)
+        self.factors.factorize(self.shift, deadline)
     }
 
     /// Solves for the step. Returns false if it is not finite or, with `checked`, if
@@ -375,8 +381,8 @@ impl KktSystem {
         if self.shift == 0. && !checked {
             return true;
         }
-        let accurate = if self.shift == 0. { 1e-8 } else { 1e-12 };
-        let target = accurate * (1. + largest(&self.rhs));
+        let size = 1. + largest(&self.rhs);
+        let target = size * if self.shift == 0. { ACCURATE } else { REFINED };
         let mut error = self.remaining_error(problem);
         for k in 0..DIRECTIONS {
             if error <= target || !error.is_finite() || !self.improve(problem, k) {
@@ -384,7 +390,14 @@ impl KktSystem {
             }
             error = self.remaining_error(problem);
         }
-        error.is_finite() && (error <= target || self.shift > 0.)
+        self.accurate = error <= ACCURATE * size;
+        self.accurate || (error.is_finite() && self.shift > 0.)
+    }
+
+    /// Whether the last checked solution solves its system with a small error. A
+    /// solution of a shifted factorization counts even if it does not.
+    pub fn is_accurate(&self) -> bool {
+        self.accurate
     }
 
     /// Improves the solution along direction `k`, which it finds from the error and the
