@@ -489,3 +489,38 @@ fn for_each_product(rows: &CscMatrix, mut add: impl FnMut(usize, usize, f64)) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Problem, Settings};
+
+    /// `min ½ xᵀ P x` without constraints, for a diagonal `P` that is not scaled.
+    fn unconstrained(diagonal: &[f64]) -> ScaledProblem {
+        let n = diagonal.len();
+        let entries = diagonal.iter().enumerate().map(|(j, &v)| (j, j, v));
+        let p = CscMatrix::from_triplets(n, n, entries).unwrap();
+        let settings = Settings {
+            scaling_iter: 0,
+            ..Settings::default()
+        };
+        ScaledProblem::new(&Problem::new(p, vec![0.; n]), &settings).unwrap()
+    }
+
+    #[test]
+    fn refinement_removes_a_shift_that_exceeds_the_matrix() {
+        // The shift is 1e-8. Repeating `v += F⁻¹ e` would leave 0.9 of the error in the
+        // last variable each time. One direction for each distinct element is enough.
+        let diagonal = [1., 1e-8, 3e-9, 1e-9];
+        let problem = unconstrained(&diagonal);
+        let mut system = KktSystem::new(&problem, KktForm::Full, Deadline(None)).unwrap();
+        let (point, mut step) = (Point::new(&problem), Point::new(&problem));
+        assert!(system.factorize(&problem, &point, [0., 1.], true, Deadline(None)));
+        let mut r = Point::new(&problem);
+        r.x.fill(1.);
+        assert!(system.solve(&problem, &r, true, &mut step));
+        for (x, d) in zip(&step.x, diagonal) {
+            assert!((d * x - 1.).abs() < 1e-11, "{:?}", step.x);
+        }
+    }
+}

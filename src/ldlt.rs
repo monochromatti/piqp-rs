@@ -65,6 +65,7 @@ impl Ldlt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     /// A quasi-definite matrix from a cheap deterministic sequence.
     fn sample(n: usize, negative: usize) -> CscMatrix {
@@ -157,6 +158,13 @@ mod tests {
         let mut residual = vec![1.; 30];
         matrix.add_symmetric_mul(-1., &x, &mut residual);
         assert!(residual.iter().all(|r| r.abs() < 1e-12));
+    }
+
+    #[test]
+    fn the_analysis_ends_at_the_deadline() {
+        let expired = Deadline(Some(Instant::now()));
+        let result = Ldlt::new(&sample(12, 5), expired);
+        assert_eq!(result.err(), Some(Error::TimeLimit));
     }
 
     #[test]

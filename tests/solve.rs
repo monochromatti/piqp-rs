@@ -548,6 +548,21 @@ fn a_solve_ends_at_its_deadline_and_can_go_on_later() {
 }
 
 #[test]
+fn a_solve_without_time_keeps_nothing_of_the_last_one() {
+    let problem = mixed(1, 20);
+    let expired = Settings {
+        deadline: Some(Instant::now()),
+        ..Settings::default()
+    };
+    let mut fresh = Solver::new(&problem, Settings::default()).unwrap();
+    let mut used = Solver::new(&problem, Settings::default()).unwrap();
+    assert!(used.solve().y.iter().any(|y| *y != 0.));
+    fresh.set_settings(expired).unwrap();
+    used.set_settings(expired).unwrap();
+    assert_eq!(*used.solve(), *fresh.solve());
+}
+
+#[test]
 fn a_setup_ends_at_its_deadline() {
     let expired = Settings {
         deadline: Some(Instant::now()),
@@ -558,7 +573,7 @@ fn a_setup_ends_at_its_deadline() {
 }
 
 #[test]
-fn a_long_factorization_ends_at_its_deadline() {
+fn a_deadline_applies_to_the_first_linear_system() {
     // A dense objective, whose minimum has equal variables.
     let n = 150;
     let entries = (0..n * n).map(|k| (k / n, k % n, if k / n == k % n { 2. } else { 1. }));

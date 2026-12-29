@@ -425,3 +425,58 @@ impl Run {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// The factor of a full matrix, divided into blocks of the given widths, with the
+    /// values of `n I + 1 1ᵀ`.
+    fn full(widths: &[usize]) -> Factor {
+        let n: usize = widths.iter().sum();
+        let (mut blocks, mut rows, mut end) = (Vec::new(), Vec::new(), 0);
+        for (height, &width) in widths.iter().enumerate() {
+            end += width;
+            rows.extend(end as u32..n as u32);
+            blocks.push(Shape {
+                height,
+                width,
+                length: n - end,
+            });
+        }
+        let pattern = Pattern {
+            order: (0..n as u32).collect(),
+            blocks,
+            rows,
+        };
+        let entries = (0..n).flat_map(|j| (0..=j).map(move |i| (i, j)));
+        let (mut factor, places) = Factor::new(pattern, entries.clone()).unwrap();
+        for (place, (i, j)) in zip(places, entries) {
+            factor.values_mut()[place as usize] = if i == j { n as f64 + 1. } else { 1. };
+        }
+        factor
+    }
+
+    #[test]
+    fn long_eliminations_end_at_the_deadline() {
+        let expired = Deadline(Some(Instant::now()));
+        // Only the first block of each is long enough to look at the clock: a narrow and
+        // a wide one with many rows below them, and one with several panels.
+        let short = [10; 13];
+        let after = |width| [&[width][..], &short].concat();
+        for widths in [after(1), after(10), vec![40]] {
+            assert!(!full(&widths).factorize(expired), "{widths:?}");
+
+            let mut factor = full(&widths);
+            assert!(factor.factorize(Deadline(None)));
+            // The sum of each row is `2 n`.
+            let n = factor.x.len();
+            let mut x = vec![2. * n as f64; n];
+            factor.solve(&mut x);
+            assert!(x.iter().all(|x| (x - 1.).abs() < 1e-13), "{widths:?}");
+        }
+        // Short ones do not look at it.
+        assert!(full(&short[1..]).factorize(expired));
+    }
+}
