@@ -172,6 +172,11 @@ impl Factor {
                 }
                 own = &own[columns..];
             }
+            // There can be more places than entries, since blocks may share a target.
+            if u32::try_from(places.len()).is_err() {
+                let message = "the factor has more than 2³² changes of a block by another";
+                return Err(Error::Factorization(message.into()));
+            }
         }
         let wide = || blocks.iter().filter(|shape| shape.width > NARROW);
         let width = wide().map(|shape| shape.width).max().unwrap_or(0);
