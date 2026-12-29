@@ -51,6 +51,11 @@ fn updates_and_solves_allocate_nothing() {
         KktForm::CondenseInequalities,
         KktForm::CondenseAll,
     ];
+    // Products of dense blocks use a buffer that is created once per thread.
+    let dense = chain(300, true, 1.5);
+    let mut solver = Solver::new(&dense, Settings::default()).unwrap();
+    assert_eq!(solver.solve().status, Status::Solved);
+
     for (n, dense) in [(80, false), (300, true)] {
         for kkt_form in forms {
             for always_refine in [false, true] {

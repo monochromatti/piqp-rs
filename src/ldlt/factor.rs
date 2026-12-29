@@ -16,7 +16,7 @@
 //! a run has a count that depends only on the shape. The processor thus neither
 //! mispredicts the end of each short loop nor waits for the pivot of the previous block.
 
-use super::dense::{self, OuterProduct, Packed, TARGETS};
+use super::dense::{self, NARROW, TARGETS, columns, row_product};
 use super::pattern::{Pattern, Shape, inverse};
 use crate::Error;
 use std::array::from_fn;
@@ -58,13 +58,11 @@ pub(super) struct Factor {
     /// The entries by blocks. Holds the matrix before the factorization, and `L`, `M` and
     /// `D⁻¹` after it.
     values: Vec<f64>,
-    packed: Packed,
+    /// Work space for `D⁻¹ Uᵀ`, for the products of a wide block and for a solution.
+    scaled: Vec<f64>,
     work: Vec<f64>,
     x: Vec<f64>,
 }
-
-/// The largest width for which `with_shape` has a literal.
-const NARROW: usize = 8;
 
 /// Calls a function of [`Run`] with the width and the length of its blocks. Literals for
 /// small shapes let the compiler unroll the loops.
@@ -82,10 +80,6 @@ macro_rules! with_shape {
             (2, length) => $run.$narrow::<2>(length, $($argument),*),
             (3, length) => $run.$narrow::<3>(length, $($argument),*),
             (4, length) => $run.$narrow::<4>(length, $($argument),*),
-            (5, length) => $run.$narrow::<5>(length, $($argument),*),
-            (6, length) => $run.$narrow::<6>(length, $($argument),*),
-            (7, length) => $run.$narrow::<7>(length, $($argument),*),
-            (8, length) => $run.$narrow::<8>(length, $($argument),*),
             _ => $wide,
         }
     };
@@ -183,7 +177,7 @@ impl Factor {
             targets,
             places,
             values: vec![0.; size],
-            packed: Packed::new(width),
+            scaled: vec![0.; TARGETS * width],
             work: vec![0.; TARGETS * height],
             x: vec![0.; order.len()],
             order,
@@ -202,7 +196,7 @@ impl Factor {
             targets,
             places,
             values,
-            packed,
+            scaled,
             work,
             ..
         } = self;
@@ -211,7 +205,7 @@ impl Factor {
             regular &= with_shape!(
                 run,
                 eliminate(values, targets, places),
-                run.eliminate_wide(values, targets, places, packed, work)
+                run.eliminate_wide(values, targets, places, scaled, work)
             );
         }
         regular
@@ -267,11 +261,6 @@ fn subtract(
     }
 }
 
-#[inline(always)]
-fn sum<const W: usize>(terms: [f64; W]) -> f64 {
-    terms.into_iter().reduce(|a, b| a + b).unwrap_or(0.)
-}
-
 impl Run {
     fn starts(&self) -> impl Iterator<Item = Start> + use<> {
         let (first, shape) = (self.first, self.shape);
@@ -292,20 +281,17 @@ impl Run {
         places: &[u32],
     ) -> bool {
         let height = W + length;
-        let end = self.first.entries + self.count * W * height;
-        let (blocks, later) = values[self.first.entries..].split_at_mut(end - self.first.entries);
-        let targets = &targets[self.first.rows..][..self.count * length];
         let mut regular = true;
-        for k in 0..self.count {
-            let block = &mut blocks[k * W * height..][..W * height];
+        for start in self.starts() {
+            let end = start.entries + W * height;
+            let (block, later) = values[start.entries..].split_at_mut(W * height);
             regular &= dense::eliminate_panel(block, height, 0, W);
-            let targets = &targets[k * length..][..length];
+            let targets = &targets[start.rows..][..length];
             for b in 0..length {
-                let factors: [f64; W] =
-                    from_fn(|j| block[j * height + W + b] * block[j * height + j]);
-                let m: [&[f64]; W] = from_fn(|j| &block[j * height + W + b..][..length - b]);
-                let change = |a: usize| sum::<W>(from_fn(|j| m[j][a] * factors[j]));
-                subtract(later, end, targets[b], places, (0..length - b).map(change));
+                let u = columns::<W>(&block[W + b..], height, length - b);
+                let factors = from_fn(|j| u[j][0] * block[j * height + j]);
+                let changes = (0..length - b).map(|a| row_product(u, a, &factors));
+                subtract(later, end, targets[b], places, changes);
             }
             dense::scale(block, W, height);
         }
@@ -318,7 +304,7 @@ impl Run {
         values: &mut [f64],
         targets: &[Target],
         places: &[u32],
-        packed: &mut Packed,
+        scaled: &mut [f64],
         work: &mut [f64],
     ) -> bool {
         let Shape { width, length, .. } = self.shape;
@@ -327,20 +313,12 @@ impl Run {
         for start in self.starts() {
             let end = start.entries + width * height;
             let (block, later) = values[start.entries..].split_at_mut(width * height);
-            regular &= dense::eliminate(block, width, height, packed, work);
+            regular &= dense::eliminate(block, width, height, scaled, work);
             let targets = &targets[start.rows..][..length];
             for (group, targets) in targets.chunks(TARGETS).enumerate() {
                 let first = width + group * TARGETS;
-                let product = OuterProduct {
-                    block,
-                    width,
-                    height,
-                    first,
-                    targets: targets.len(),
-                    packed,
-                    out: work,
-                };
-                product.compute();
+                let count = targets.len();
+                dense::outer_product(block, width, height, first, count, scaled, work);
                 let changes = work.chunks_exact(height - first);
                 for (b, (changes, &target)) in zip(changes, targets).enumerate() {
                     subtract(later, end, target, places, changes[b..].iter().copied());
@@ -361,18 +339,16 @@ impl Run {
         x: &mut [f64],
     ) {
         let height = W + length;
-        let rows = &rows[self.first.rows..][..self.count * length];
-        for k in 0..self.count {
-            let column = self.first.column + k * W;
-            let block = &values[self.first.entries + k * W * height..][..W * height];
-            let mut y: [f64; W] = from_fn(|j| x[column + j]);
+        for start in self.starts() {
+            let block = &values[start.entries..][..W * height];
+            let mut y: [f64; W] = from_fn(|j| x[start.column + j]);
             if W > 1 {
-                dense::substitute(block, height, &mut y);
-                x[column..][..W].copy_from_slice(&y);
+                dense::substitute::<W>(block, height, &mut y);
+                x[start.column..][..W].copy_from_slice(&y);
             }
-            let rows = &rows[k * length..][..length];
-            for a in 0..length {
-                x[rows[a] as usize] -= sum::<W>(from_fn(|j| block[j * height + W + a] * y[j]));
+            let m = columns::<W>(&block[W..], height, length);
+            for (a, &row) in rows[start.rows..][..length].iter().enumerate() {
+                x[row as usize] -= row_product(m, a, &y);
             }
         }
     }
@@ -403,23 +379,18 @@ impl Run {
         x: &mut [f64],
     ) {
         let height = W + length;
-        let rows = &rows[self.first.rows..][..self.count * length];
-        for k in 0..self.count {
-            let column = self.first.column + k * W;
-            let block = &values[self.first.entries + k * W * height..][..W * height];
-            let mut y: [f64; W] = from_fn(|j| x[column + j]);
-            for j in 0..W {
-                y[j] *= block[j * height + j];
-            }
-            let rows = &rows[k * length..][..length];
-            for a in 0..length {
-                let x = x[rows[a] as usize];
+        for start in self.starts() {
+            let block = &values[start.entries..][..W * height];
+            let mut y: [f64; W] = from_fn(|j| x[start.column + j] * block[j * height + j]);
+            let m = columns::<W>(&block[W..], height, length);
+            for (a, &row) in rows[start.rows..][..length].iter().enumerate() {
+                let x = x[row as usize];
                 for j in 0..W {
-                    y[j] -= block[j * height + W + a] * x;
+                    y[j] -= m[j][a] * x;
                 }
             }
-            dense::substitute_back(block, height, &mut y);
-            x[column..][..W].copy_from_slice(&y);
+            dense::substitute_back::<W>(block, height, &mut y);
+            x[start.column..][..W].copy_from_slice(&y);
         }
     }
 
