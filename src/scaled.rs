@@ -23,7 +23,7 @@
 mod optimality;
 
 use crate::problem::INFINITE;
-use crate::vector::{dot, largest, largest_product, multiply, subtract};
+use crate::vector::{dot, larger, largest, largest_product, multiply, subtract};
 use crate::{CscMatrix, Error, Problem, Settings, Solution};
 pub(crate) use optimality::{Quality, Violation};
 use std::iter::zip;
@@ -427,8 +427,8 @@ fn set_column_norms(upper: &CscMatrix, gamma: f64, d: &[f64], norms: &mut [f64])
     norms.fill(0.);
     upper.entries().for_each(|(i, j, v)| {
         let size = (gamma * v * d[i] * d[j]).abs();
-        norms[i] = norms[i].max(size);
-        norms[j] = norms[j].max(size);
+        norms[i] = larger(norms[i], size);
+        norms[j] = larger(norms[j], size);
     });
 }
 
