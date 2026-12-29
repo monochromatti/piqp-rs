@@ -447,6 +447,7 @@ name = "piqp"
 version = "0.1.0"
 dependencies = [
  "faer",
+ "pulp",
  "thiserror 2.0.24",
 ]
 
