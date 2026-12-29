@@ -18,14 +18,63 @@
 
 mod start;
 
-use crate::kkt::KktSystem;
-use crate::scaled::{Point, Quality, ScaledProblem, Violation};
-use crate::settings::Deadline;
+use crate::kkt::{KktSystem, Shift, SolveCheck};
+use crate::ldlt::FactorError;
+use crate::scaled::{Point, PrimalDual, Quality, RowBuffers, ScaledProblem, Violation};
+use crate::settings::ValidatedSettings;
 use crate::solution::check_guess;
 use crate::vector::{dot, longest_step};
 use crate::{Error, Info, Problem, Settings, Solution, Status};
 use std::iter::zip;
 use std::mem::replace;
+
+impl From<FactorError> for Status {
+    fn from(error: FactorError) -> Self {
+        match error {
+            FactorError::Singular => Self::NumericalFailure,
+            FactorError::TimeLimit => Self::TimeLimit,
+        }
+    }
+}
+
+/// Whether a solve starts from the standard starting point or a guess.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Start {
+    Cold,
+    Warm,
+}
+
+/// Result of one [`Solver::iterate`] run.
+enum IterateOutcome {
+    Done(Status),
+    /// A warm-started solve failed numerically or stalled; retry from a cold start.
+    RetryCold,
+}
+
+/// A value paired between the two proximal terms: `dual` for the variables (`ρ`,
+/// delaying the dual equation) and `primal` for the multipliers (`δ`, delaying
+/// the primal equations).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DualPrimal<T> {
+    dual: T,
+    primal: T,
+}
+
+impl<T: Copy> DualPrimal<T> {
+    fn both(value: T) -> Self {
+        Self {
+            dual: value,
+            primal: value,
+        }
+    }
+
+    fn map<U>(self, mut f: impl FnMut(T) -> U) -> DualPrimal<U> {
+        DualPrimal {
+            dual: f(self.dual),
+            primal: f(self.primal),
+        }
+    }
+}
 
 /// A problem prepared for repeated solves.
 ///
@@ -55,40 +104,37 @@ use std::mem::replace;
 /// # Ok::<(), piqp::Error>(())
 /// ```
 pub struct Solver {
-    settings: Settings,
+    settings: ValidatedSettings,
     problem: ScaledProblem,
     kkt: KktSystem,
     solution: Solution,
 
     /// The iterate `(x, y, z, s)`.
     point: Point,
-    /// The proximal center `(ξ, λ, ν)`. Its slacks are not used.
-    center: Point,
+    /// The proximal center `(ξ, λ, ν)`.
+    center: PrimalDual,
     /// `(-gradient, b - A x, h - H x - s)`, without proximal terms.
-    residual: Point,
+    residual: PrimalDual,
     /// The Newton equations and their solution. Work space between the steps.
     rhs: Point,
     step: Point,
     /// Values for each row of `G` and each variable. Work space.
-    rows: [Vec<f64>; 2],
+    rows: RowBuffers,
     state: State,
 }
 
 /// The numbers that change during a solve.
-///
-/// Pairs belong to the proximal terms of the variables and of the multipliers. The
-/// first term delays the dual equation, and the second the primal ones.
 #[derive(Clone, Copy)]
 struct State {
     iterations: usize,
-    /// `ρ` and `δ`.
-    weights: [f64; 2],
+    /// `ρ` (`dual`) and `δ` (`primal`).
+    weights: DualPrimal<f64>,
     /// Smallest `ρ` and `δ` at present.
     floor: f64,
     /// Whether each center is at the iterate.
-    centered: [bool; 2],
+    centered: DualPrimal<bool>,
     /// Steps in which each center stayed.
-    stalled: [usize; 2],
+    stalled: DualPrimal<usize>,
     /// Whether linear solves are refined.
     refine: bool,
     /// Inaccurate steps since the last one that reduced an error or `μ`.
@@ -97,39 +143,63 @@ struct State {
 }
 
 impl State {
-    fn new(settings: &Settings, iterations: usize) -> Self {
+    fn new(settings: &ValidatedSettings, iterations: usize) -> Self {
         Self {
             iterations,
-            weights: [settings.rho_init, settings.delta_init],
+            weights: DualPrimal {
+                dual: settings.rho_init,
+                primal: settings.delta_init,
+            },
             floor: settings.reg_min,
-            centered: [false; 2],
-            stalled: [0; 2],
+            centered: DualPrimal::both(false),
+            stalled: DualPrimal::both(0),
             refine: settings.always_refine,
             idle: 0,
             quality: Quality::default(),
         }
     }
 
+    fn shift(&self) -> Shift {
+        if self.refine {
+            Shift::Small
+        } else {
+            Shift::None
+        }
+    }
+
     /// Updates the penalties, Algorithm 2: weakens the terms in step with `μ`, by less
     /// if their equation makes no progress, and not at all if that would move the
     /// iterate far from the center.
-    fn weaken(&mut self, progress: [bool; 2], near: [bool; 2], mu_before: f64) {
+    fn weaken(&mut self, progress: DualPrimal<bool>, near: DualPrimal<bool>, mu_before: f64) {
         // Without limits, `μ` is zero.
         let decrease = if mu_before > 0. {
             ((mu_before - self.quality.mu) / mu_before).max(0.)
         } else {
             0.9
         };
-        for i in 0..2 {
-            let share = if progress[i] {
+        for (weight, stalled, progress, near) in [
+            (
+                &mut self.weights.dual,
+                &mut self.stalled.dual,
+                progress.dual,
+                near.dual,
+            ),
+            (
+                &mut self.weights.primal,
+                &mut self.stalled.primal,
+                progress.primal,
+                near.primal,
+            ),
+        ] {
+            let share = if progress {
                 1.
-            } else if near[i] {
+            } else if near {
                 0.666
             } else {
                 0.
             };
-            self.weights[i] = ((1. - share * decrease) * self.weights[i]).max(self.floor);
-            self.stalled[i] += usize::from(!progress[i]);
+            *weight = ((1. - share * decrease) * *weight).max(self.floor);
+            *stalled += usize::from(!progress);
         }
     }
 
@@ -143,18 +213,19 @@ impl State {
         }
         if self.idle >= IDLE_STEPS && self.floor < usual_floor {
             self.floor = usual_floor;
-            self.stalled = [0; 2];
+            self.stalled = DualPrimal::both(0);
             self.idle = 0;
         }
     }
 
     /// Whether a center stays although its term is as weak as allowed.
     fn stalled(&self) -> bool {
-        (0..2).any(|i| self.stalled[i] > STALLED_STEPS && self.weights[i] == self.floor)
+        (self.stalled.dual > STALLED_STEPS && self.weights.dual == self.floor)
+            || (self.stalled.primal > STALLED_STEPS && self.weights.primal == self.floor)
     }
 
     fn info(&self) -> Info {
-        let (quality, [rho, delta]) = (&self.quality, self.weights);
+        let quality = &self.quality;
         Info {
             iterations: self.iterations,
             primal_objective: quality.primal_objective,
@@ -163,8 +234,8 @@ impl State {
             primal_residual: quality.primal.size,
             dual_residual: quality.dual.size,
             mu: quality.mu,
-            rho,
-            delta,
+            rho: self.weights.dual,
+            delta: self.weights.primal,
         }
     }
 }
@@ -188,24 +259,25 @@ impl Solver {
     /// Checks and prepares a problem. Returns [`Error::TimeLimit`] if
     /// [`Settings::deadline`] passes before that is done.
     pub fn new(problem: &Problem, settings: Settings) -> Result<Self, Error> {
-        settings.validate()?;
-        let deadline = Deadline(settings.deadline);
+        let settings = settings.validate()?;
+        let deadline = settings.deadline();
         deadline.check()?;
         let scaled = ScaledProblem::new(problem, &settings)?;
         let kkt = KktSystem::new(&scaled, settings.kkt_form, deadline)?;
         deadline.check()?;
         // A clone would not keep the memory reserved for more limits.
         let point = || Point::new(&scaled);
+        let pd = || PrimalDual::new(&scaled);
         Ok(Self {
             settings,
             kkt,
             solution: Solution::zeros(scaled.n, scaled.p, scaled.m),
             point: point(),
-            center: point(),
-            residual: point(),
+            center: pd(),
+            residual: pd(),
             rhs: point(),
             step: point(),
-            rows: [(); 2].map(|_| vec![0.; scaled.m + scaled.n]),
+            rows: RowBuffers::new(scaled.m + scaled.n),
             state: State::new(&settings, 0),
             problem: scaled,
         })
@@ -218,15 +290,11 @@ impl Solver {
     pub fn update(&mut self, problem: &Problem) -> Result<(), Error> {
         self.problem.update(problem, &self.settings)?;
         self.kkt.update(&self.problem);
-        for point in [
-            &mut self.point,
-            &mut self.center,
-            &mut self.residual,
-            &mut self.rhs,
-            &mut self.step,
-        ] {
-            point.resize(&self.problem);
-        }
+        self.point.resize(&self.problem);
+        self.center.resize(&self.problem);
+        self.residual.resize(&self.problem);
+        self.rhs.resize(&self.problem);
+        self.step.resize(&self.problem);
         Ok(())
     }
 
@@ -239,7 +307,7 @@ impl Solver {
     /// [`update`](Self::update). `kkt_form` cannot change, because it decides the
     /// pattern of the linear systems.
     pub fn set_settings(&mut self, settings: Settings) -> Result<(), Error> {
-        settings.validate()?;
+        let settings = settings.validate()?;
         if settings.kkt_form != self.settings.kkt_form {
             return Err(Error::Setting("kkt_form", "is fixed at construction"));
         }
@@ -251,11 +319,13 @@ impl Solver {
     /// [`Settings::warm_start`], starts from the last solution instead, if there is
     /// one.
     pub fn solve(&mut self) -> &Solution {
-        let warm = self.settings.warm_start && self.solution.status == Status::Solved;
-        if warm {
+        let start = if self.settings.warm_start && self.solution.status == Status::Solved {
             self.problem.load(&self.solution, &mut self.point);
-        }
-        self.run(warm)
+            Start::Warm
+        } else {
+            Start::Cold
+        };
+        self.run(start)
     }
 
     /// Solves the current problem from the solution of a similar one. A close guess
@@ -270,7 +340,7 @@ impl Solver {
         let ScaledProblem { n, p, m, .. } = self.problem;
         guess.check_guess(n, p, m)?;
         self.problem.load(guess, &mut self.point);
-        Ok(self.run(true))
+        Ok(self.run(Start::Warm))
     }
 
     /// Like [`solve_from`](Self::solve_from), but from the variables alone. The
@@ -294,7 +364,7 @@ impl Solver {
         self.problem.load_x(x, &mut self.point);
         self.state = State::new(&self.settings, 0);
         self.estimate_multipliers();
-        Ok(self.run(true))
+        Ok(self.run(Start::Warm))
     }
 
     /// The result of the last solve.
@@ -302,47 +372,56 @@ impl Solver {
         &self.solution
     }
 
-    /// Solves from the guess in `point` if `warm`. Without a guess, or if that attempt
-    /// fails, solves from the standard starting point.
+    /// Solves from the guess in `point` if [`Start::Warm`]. Without a guess, or if
+    /// that attempt fails or gets stuck, solves from the standard starting point.
     ///
     /// The second attempt is needed because `s` and `z` of a pair can both be close
     /// to zero near a guess. If the new solution needs one of them, it may be unable
     /// to grow again. The cold start keeps all pairs away from zero for longer.
-    fn run(&mut self, warm: bool) -> &Solution {
-        let mut status = Status::NumericalFailure;
+    fn run(&mut self, start: Start) -> &Solution {
         self.state = State::new(&self.settings, 0);
-        if warm {
-            self.warm_start();
-            status = self.iterate(warm);
-        }
-        if status == Status::NumericalFailure {
-            self.state = State::new(&self.settings, self.state.iterations);
-            status = if self.cold_start() {
-                self.iterate(false)
-            } else {
-                self.evaluate();
-                self.failure()
-            };
-        }
+        let status = match start {
+            Start::Warm => {
+                self.warm_start();
+                match self.iterate(Start::Warm) {
+                    IterateOutcome::Done(status) => status,
+                    IterateOutcome::RetryCold => self.run_cold(),
+                }
+            }
+            Start::Cold => self.run_cold(),
+        };
         self.problem.store(&self.point, &mut self.solution);
         self.solution.status = status;
         self.solution.info = self.state.info();
         &self.solution
     }
 
-    /// Algorithm 1 of the paper, from the starting point in `point`. After a warm
-    /// start, being stuck counts as a numerical failure.
-    fn iterate(&mut self, warm: bool) -> Status {
+    fn run_cold(&mut self) -> Status {
+        self.state = State::new(&self.settings, self.state.iterations);
+        match self.cold_start() {
+            Ok(()) => match self.iterate(Start::Cold) {
+                IterateOutcome::Done(status) => status,
+                IterateOutcome::RetryCold => Status::NumericalFailure,
+            },
+            Err(error) => {
+                self.evaluate();
+                error.into()
+            }
+        }
+    }
+
+    /// Algorithm 1 of the paper, from the starting point in `point`.
+    fn iterate(&mut self, start: Start) -> IterateOutcome {
         let settings = self.settings;
-        self.recenter([true; 2]);
+        self.recenter(DualPrimal::both(true));
         self.evaluate();
         let mut now = self.state.quality;
         if settings.accepts(&now) {
-            return Status::Solved;
+            return IterateOutcome::Done(Status::Solved);
         }
         for step in 1..=settings.max_iter - self.state.iterations {
-            if self.deadline().passed() {
-                return Status::TimeLimit;
+            if settings.deadline().passed() {
+                return IterateOutcome::Done(Status::TimeLimit);
             }
             self.state.iterations += 1;
             // Keeps divisions by `z` safe. The place matters: the raised products count
@@ -352,50 +431,68 @@ impl Solver {
             }
             let mu = self.point.mean_product();
             let near = self.near_center();
-            if near == [true; 2] && self.state.stalled() {
+            if near == DualPrimal::both(true) && self.state.stalled() {
                 // Give up some stability of the factorization.
                 self.state.floor = settings.reg_min_stalled;
-                self.state.stalled = [0; 2];
+                self.state.stalled = DualPrimal::both(0);
             }
-            if !self.factorized(|solver| solver.newton_step(mu)) {
+            if let Err(error) = self.retry_factorized(|solver| solver.newton_step(mu)) {
                 self.state.iterations -= 1;
-                return self.failure();
+                return match (start, error) {
+                    (Start::Warm, FactorError::Singular) => IterateOutcome::RetryCold,
+                    (_, error) => IterateOutcome::Done(error.into()),
+                };
             }
             self.move_point();
             self.evaluate();
             let last = replace(&mut now, self.state.quality);
             if settings.accepts(&now) {
-                return Status::Solved;
+                return IterateOutcome::Done(Status::Solved);
             }
             let fell = |now: Violation, last: Violation| now.size < PROGRESS * last.size;
-            let fell = [fell(now.dual, last.dual), fell(now.primal, last.primal)];
+            let fell = DualPrimal {
+                dual: fell(now.dual, last.dual),
+                primal: fell(now.primal, last.primal),
+            };
             if let Some(status) = self.prove_unsolvable(fell) {
-                return status;
+                return IterateOutcome::Done(status);
             }
-            if warm && self.stuck(&last) && self.state.iterations < settings.max_iter {
-                return Status::NumericalFailure;
+            if start == Start::Warm
+                && self.stuck(&last)
+                && self.state.iterations < settings.max_iter
+            {
+                return IterateOutcome::RetryCold;
             }
 
-            let accurate = [now.dual, now.primal].map(|error| settings.accurate(error));
+            let accurate = DualPrimal {
+                dual: settings.accurate(now.dual),
+                primal: settings.accurate(now.primal),
+            };
             let weakest = self.state.weights.map(|v| v == settings.reg_min_stalled);
-            let progress = [0, 1].map(|i| fell[i] || accurate[i] || weakest[i]);
+            let progress = DualPrimal {
+                dual: fell.dual || accurate.dual || weakest.dual,
+                primal: fell.primal || accurate.primal || weakest.primal,
+            };
             let near = near.map(|near| near || step < 5);
-            let moved = fell != [false; 2] || now.mu < PROGRESS * mu;
+            let moved = fell.dual || fell.primal || now.mu < PROGRESS * mu;
             let accurate_step = self.kkt.is_accurate();
             self.state
                 .leave_standstill(moved, accurate_step, settings.reg_min);
             self.state.weaken(progress, near, mu);
             self.recenter(progress);
-            if progress != [true; 2] {
+            if progress != DualPrimal::both(true) {
                 // A solved subproblem calls for a new center even if the errors stall.
                 // The steps between centers then tend to a proof of infeasibility.
                 self.set_proximal_residual();
                 let dual = self.problem.dual_norm(&self.rhs.x);
                 let primal = self.problem.primal_norm(&self.rhs.y, &self.rhs.z);
-                self.recenter([dual < 0.1 * now.dual.size, primal < 0.1 * now.primal.size]);
+                self.recenter(DualPrimal {
+                    dual: dual < 0.1 * now.dual.size,
+                    primal: primal < 0.1 * now.primal.size,
+                });
             }
         }
-        Status::MaxIterations
+        IterateOutcome::Done(Status::MaxIterations)
     }
 
     /// Tests whether the way from the center proves that there is no solution. If
@@ -403,22 +500,30 @@ impl Solver {
     ///
     /// Iterates also move far while they converge, so the error that such a problem
     /// cannot reduce must have stalled.
-    fn prove_unsolvable(&mut self, [dual_fell, primal_fell]: [bool; 2]) -> Option<Status> {
-        if dual_fell && primal_fell {
+    fn prove_unsolvable(&mut self, fell: DualPrimal<bool>) -> Option<Status> {
+        if fell.dual && fell.primal {
             return None;
         }
         let settings = &self.settings;
-        let tolerance = [settings.eps_primal_infeasible, settings.eps_dual_infeasible];
         let (problem, point) = (&self.problem, &mut self.point);
-        let (direction, proof, rows) = (&mut self.step, &mut self.rhs, &mut self.rows[0]);
+        let (direction, proof, rows) = (&mut self.step.pd, &mut self.rhs.pd, &mut self.rows.net);
         direction.set_difference(point, &self.center);
-        if !primal_fell && problem.proves_infeasible(direction, &point.x, tolerance[0], proof, rows)
+        if !fell.primal
+            && problem.proves_infeasible(
+                direction,
+                &point.x,
+                settings.eps_primal_infeasible,
+                proof,
+                rows,
+            )
         {
             point.y.copy_from_slice(&proof.y);
             point.z.copy_from_slice(&proof.z);
             return Some(Status::PrimalInfeasible);
         }
-        if !dual_fell && problem.proves_unbounded(&direction.x, tolerance[1], proof, rows) {
+        if !fell.dual
+            && problem.proves_unbounded(&direction.x, settings.eps_dual_infeasible, proof, rows)
+        {
             point.x.copy_from_slice(&proof.x);
             return Some(Status::DualInfeasible);
         }
@@ -435,68 +540,70 @@ impl Solver {
         products > 0. && products < STUCK * allowed && now.gap.size > 0.5 * last.gap.size
     }
 
-    fn deadline(&self) -> Deadline {
-        Deadline(self.settings.deadline)
-    }
-
-    /// Why there was no [step](Self::factorized).
-    fn failure(&self) -> Status {
-        if self.deadline().passed() {
-            Status::TimeLimit
-        } else {
-            Status::NumericalFailure
-        }
-    }
-
-    /// Factorizes at the current point and runs `solve`. If either fails, starts
-    /// to refine linear solves, and then strengthens the proximal terms. Gives up when
-    /// the deadline passes, which also ends a factorization.
-    fn factorized(&mut self, solve: impl Fn(&mut Self) -> bool) -> bool {
+    /// Runs `attempt`, which factorizes and solves at the current point. If either
+    /// fails, starts to refine linear solves, and then strengthens the proximal
+    /// terms. Gives up when the deadline passes, which also ends a factorization.
+    pub(super) fn retry_factorized(
+        &mut self,
+        mut attempt: impl FnMut(&mut Self) -> Result<bool, FactorError>,
+    ) -> Result<(), FactorError> {
         for _ in 0..FACTORIZATIONS {
-            let (weights, refine) = (self.state.weights, self.state.refine);
-            let deadline = self.deadline();
-            let factorized =
-                self.kkt
-                    .factorize(&self.problem, &self.point, weights, refine, deadline);
-            if factorized && solve(self) {
-                return true;
+            match attempt(self) {
+                Ok(true) => return Ok(()),
+                Err(FactorError::TimeLimit) => return Err(FactorError::TimeLimit),
+                Ok(false) | Err(FactorError::Singular) => {}
             }
-            if deadline.passed() {
-                return false;
+            if self.settings.deadline().passed() {
+                return Err(FactorError::TimeLimit);
             }
-            if refine {
-                self.state.weights = weights.map(|weight| 100. * weight);
+            if self.state.refine {
+                self.state.weights = self.state.weights.map(|weight| 100. * weight);
                 self.state.floor = (10. * self.state.floor).min(self.settings.eps_abs);
             }
             self.state.refine = true;
         }
-        false
+        Err(FactorError::Singular)
     }
 
     /// Mehrotra's predictor and corrector: a first step towards `s z = 0` shows how
     /// much the products can shrink and what a linear step leaves of them.
-    fn newton_step(&mut self, mu: f64) -> bool {
+    fn newton_step(&mut self, mu: f64) -> Result<bool, FactorError> {
         self.set_proximal_residual();
         let Self {
+            settings,
             problem,
             kkt,
-            point: Point { s, z, .. },
+            point,
             rhs,
             step,
+            state,
             ..
         } = self;
-        for (r, (s, z)) in zip(&mut rhs.s, zip(&*s, &*z)) {
+        let mut factored = kkt.factorize(
+            problem,
+            point,
+            state.weights.dual,
+            state.weights.primal,
+            state.shift(),
+            settings.deadline(),
+        )?;
+        let (s, z) = (&point.s, &point.z);
+        for (r, (s, z)) in zip(&mut rhs.s, zip(s, z)) {
             *r = -s * z;
         }
         // An inaccurate first step does not matter, because only the second is taken.
-        let last = s.is_empty();
-        if !kkt.solve(problem, rhs, last, step) {
-            return false;
+        let check = if s.is_empty() {
+            SolveCheck::Checked
+        } else {
+            SolveCheck::Unchecked
+        };
+        if !factored.solve(problem, rhs, check, step) {
+            return Ok(false);
         }
-        if last {
-            return true;
+        if s.is_empty() {
+            return Ok(true);
         }
-        let (ds, dz, tau) = (&step.s, &step.z, self.settings.tau);
+        let (ds, dz, tau) = (&step.s, &step.z, settings.tau);
         let (a, b) = (longest_step(s, ds, tau), longest_step(z, dz, tau));
         // The mean of `(s + a Δs) (z + b Δz)`
         let products = mu * s.len() as f64 + a * dot(ds, z) + b * dot(s, dz) + a * b * dot(ds, dz);
@@ -504,17 +611,38 @@ impl Solver {
         for (r, (ds, dz)) in zip(&mut rhs.s, zip(ds, dz)) {
             *r += sigma * mu - ds * dz;
         }
-        kkt.solve(problem, rhs, true, step)
+        Ok(factored.solve(problem, rhs, SolveCheck::Checked, step))
     }
 
     /// `rhs = residual` plus the forces `-ρ (x - ξ)`, `δ (y - λ)` and `δ (z - ν)`.
     fn set_proximal_residual(&mut self) {
-        let ([rho, delta], [x, multipliers]) = (self.state.weights, self.state.centered);
-        let (out, r, v, center) = (&mut self.rhs, &self.residual, &self.point, &self.center);
+        let (weights, centered) = (self.state.weights, self.state.centered);
+        let (out, r, v, center) = (&mut self.rhs.pd, &self.residual, &self.point, &self.center);
         let blocks = [
-            (&mut out.x, &r.x, -rho, &v.x, &center.x, x),
-            (&mut out.y, &r.y, delta, &v.y, &center.y, multipliers),
-            (&mut out.z, &r.z, delta, &v.z, &center.z, multipliers),
+            (
+                &mut out.x,
+                &r.x,
+                -weights.dual,
+                &v.x,
+                &center.x,
+                centered.dual,
+            ),
+            (
+                &mut out.y,
+                &r.y,
+                weights.primal,
+                &v.y,
+                &center.y,
+                centered.primal,
+            ),
+            (
+                &mut out.z,
+                &r.z,
+                weights.primal,
+                &v.z,
+                &center.z,
+                centered.primal,
+            ),
         ];
         for (out, r, weight, v, center, centered) in blocks {
             if centered {
@@ -532,12 +660,12 @@ impl Solver {
         let (point, step, tau) = (&mut self.point, &self.step, self.settings.tau);
         let primal = longest_step(&point.s, &step.s, tau);
         let dual = longest_step(&point.z, &step.z, tau);
-        self.state.centered = [false; 2];
+        self.state.centered = DualPrimal::both(false);
         let blocks = [
-            (&mut point.x, &step.x, primal),
+            (&mut point.pd.x, &step.x, primal),
             (&mut point.s, &step.s, primal),
-            (&mut point.y, &step.y, dual),
-            (&mut point.z, &step.z, dual),
+            (&mut point.pd.y, &step.y, dual),
+            (&mut point.pd.z, &step.z, dual),
         ];
         for (v, step, length) in blocks {
             for (v, dv) in zip(v, step) {
@@ -554,29 +682,31 @@ impl Solver {
     }
 
     /// Moves the center of the variables or of the multipliers to the iterate.
-    fn recenter(&mut self, which: [bool; 2]) {
+    fn recenter(&mut self, which: DualPrimal<bool>) {
         let (point, center) = (&self.point, &mut self.center);
-        if which[0] {
+        if which.dual {
             center.x.copy_from_slice(&point.x);
         }
-        if which[1] {
+        if which.primal {
             center.y.copy_from_slice(&point.y);
             center.z.copy_from_slice(&point.z);
         }
-        for (centered, moved) in zip(&mut self.state.centered, which) {
-            *centered |= moved;
-        }
+        self.state.centered.dual |= which.dual;
+        self.state.centered.primal |= which.primal;
     }
 
     /// Whether `ρ |x - ξ|` and `δ |(y - λ, z - ν)|` are small.
-    fn near_center(&mut self) -> [bool; 2] {
-        if self.state.centered == [true; 2] {
-            return [true; 2];
+    fn near_center(&mut self) -> DualPrimal<bool> {
+        if self.state.centered == DualPrimal::both(true) {
+            return DualPrimal::both(true);
         }
-        let ([rho, delta], way) = (self.state.weights, &mut self.rhs);
+        let (weights, way) = (self.state.weights, &mut self.rhs.pd);
         way.set_difference(&self.point, &self.center);
         let x = self.problem.x_norm(&way.x);
         let y = self.problem.multiplier_norm(&way.y, &way.z);
-        [rho * x < FAR_FROM_CENTER, delta * y < FAR_FROM_CENTER]
+        DualPrimal {
+            dual: weights.dual * x < FAR_FROM_CENTER,
+            primal: weights.primal * y < FAR_FROM_CENTER,
+        }
     }
 }

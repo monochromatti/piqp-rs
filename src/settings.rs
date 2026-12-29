@@ -114,21 +114,43 @@ impl Default for Settings {
     }
 }
 
-impl Settings {
+/// Settings whose values have been checked.
+#[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
+pub(crate) struct ValidatedSettings(Settings);
+
+impl std::ops::Deref for ValidatedSettings {
+    type Target = Settings;
+
+    #[inline]
+    fn deref(&self) -> &Settings {
+        &self.0
+    }
+}
+
+impl ValidatedSettings {
     /// Whether a point is close enough to a solution.
-    pub(crate) fn accepts(&self, quality: &Quality) -> bool {
+    pub fn accepts(&self, quality: &Quality) -> bool {
         self.accurate(quality.primal)
             && self.accurate(quality.dual)
             && (!self.check_duality_gap || quality.gap.size <= self.allowed_gap(quality))
     }
-    pub(crate) fn accurate(&self, error: Violation) -> bool {
+
+    pub fn accurate(&self, error: Violation) -> bool {
         error.size <= self.eps_abs + self.eps_rel * error.terms
     }
-    pub(crate) fn allowed_gap(&self, quality: &Quality) -> f64 {
+
+    pub fn allowed_gap(&self, quality: &Quality) -> f64 {
         self.eps_gap_abs + self.eps_gap_rel * quality.gap.terms
     }
 
-    pub(crate) fn validate(&self) -> Result<(), Error> {
+    pub fn deadline(&self) -> Deadline {
+        Deadline(self.deadline)
+    }
+}
+
+impl Settings {
+    pub(crate) fn validate(self) -> Result<ValidatedSettings, Error> {
         let positive = [
             ("eps_abs", self.eps_abs),
             ("eps_gap_abs", self.eps_gap_abs),
@@ -151,6 +173,6 @@ impl Settings {
         if self.tau >= 1. {
             return Err(Error::Setting("tau", "must be less than one"));
         }
-        Ok(())
+        Ok(ValidatedSettings(self))
     }
 }

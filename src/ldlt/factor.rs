@@ -18,6 +18,7 @@
 
 use super::dense::{self, NARROW, TARGETS, columns, row_product};
 use super::pattern::{Pattern, Shape, inverse};
+use super::{EntryPlace, FactorError, ValuesMut};
 use crate::Error;
 use crate::settings::Deadline;
 use std::array::from_fn;
@@ -96,7 +97,7 @@ impl Factor {
     pub fn new(
         pattern: Pattern,
         entries: impl Iterator<Item = (usize, usize)>,
-    ) -> Result<(Self, Vec<u32>), Error> {
+    ) -> Result<(Self, Vec<EntryPlace>), Error> {
         let Pattern {
             order,
             blocks,
@@ -147,7 +148,7 @@ impl Factor {
                 let k = rows_of(b).binary_search(&(row as u32));
                 blocks[b].width + k.expect("L contains the pattern of the matrix")
             };
-            (start_of(column) + within) as u32
+            EntryPlace((start_of(column) + within) as u32)
         };
         let entries = entries.map(place).collect();
 
@@ -196,13 +197,20 @@ impl Factor {
         Ok((factor, entries))
     }
 
-    pub fn values_mut(&mut self) -> &mut [f64] {
-        &mut self.values
+    /// Zeroes all stored entries and returns a view indexed by [`EntryPlace`].
+    pub fn clear_values(&mut self, deadline: Deadline) -> Result<ValuesMut<'_>, FactorError> {
+        // This takes long for a large factor, above all the first time.
+        for part in self.values.chunks_mut(1 << 20) {
+            if deadline.passed() {
+                return Err(FactorError::TimeLimit);
+            }
+            part.fill(0.);
+        }
+        Ok(ValuesMut(&mut self.values))
     }
 
-    /// Adds `shift` to the size of each pivot. Returns false if one is zero or not finite,
-    /// or if the deadline passes.
-    pub fn factorize(&mut self, shift: f64, deadline: Deadline) -> bool {
+    /// Adds `shift` to the size of each pivot.
+    pub fn factorize(&mut self, shift: f64, deadline: Deadline) -> Result<(), FactorError> {
         let Self {
             runs,
             targets,
@@ -212,7 +220,7 @@ impl Factor {
             work,
             ..
         } = self;
-        runs.iter().all(|run| {
+        runs.iter().try_for_each(|run| {
             with_shape!(
                 run,
                 eliminate(values, targets, places, shift, deadline),
@@ -291,12 +299,12 @@ impl Run {
         places: &[u32],
         shift: f64,
         deadline: Deadline,
-    ) -> bool {
+    ) -> Result<(), FactorError> {
         let height = W + length;
         let mut regular = true;
         for start in self.starts() {
             if length >= LONG && deadline.passed() {
-                return false;
+                return Err(FactorError::TimeLimit);
             }
             let end = start.entries + W * height;
             let (block, later) = values[start.entries..].split_at_mut(W * height);
@@ -310,7 +318,11 @@ impl Run {
             }
             dense::scale(block, W, height);
         }
-        regular
+        if regular {
+            Ok(())
+        } else {
+            Err(FactorError::Singular)
+        }
     }
 
     /// The same with buffered products, which are faster for many columns.
@@ -322,18 +334,22 @@ impl Run {
         shift: f64,
         [scaled, work]: [&mut [f64]; 2],
         deadline: Deadline,
-    ) -> bool {
+    ) -> Result<(), FactorError> {
         let Shape { width, length, .. } = self.shape;
         let height = width + length;
         let mut regular = true;
         for start in self.starts() {
             let end = start.entries + width * height;
             let (block, later) = values[start.entries..].split_at_mut(width * height);
-            regular &= dense::eliminate(block, width, height, shift, scaled, work, deadline);
+            match dense::eliminate(block, width, height, shift, scaled, work, deadline) {
+                Ok(()) => {}
+                Err(FactorError::Singular) => regular = false,
+                Err(FactorError::TimeLimit) => return Err(FactorError::TimeLimit),
+            }
             let targets = &targets[start.rows..][..length];
             for (group, targets) in targets.chunks(TARGETS).enumerate() {
                 if length >= LONG && deadline.passed() {
-                    return false;
+                    return Err(FactorError::TimeLimit);
                 }
                 let first = width + group * TARGETS;
                 let count = targets.len();
@@ -345,7 +361,11 @@ impl Run {
             }
             dense::scale(block, width, height);
         }
-        regular
+        if regular {
+            Ok(())
+        } else {
+            Err(FactorError::Singular)
+        }
     }
 
     /// Solves with `L` and subtracts the products with `M` from the later rows.
@@ -456,8 +476,9 @@ mod tests {
         };
         let entries = (0..n).flat_map(|j| (0..=j).map(move |i| (i, j)));
         let (mut factor, places) = Factor::new(pattern, entries.clone()).unwrap();
+        let mut values = factor.clear_values(Deadline(None)).unwrap();
         for (place, (i, j)) in zip(places, entries) {
-            factor.values_mut()[place as usize] = if i == j { n as f64 + 1. } else { 1. };
+            values[place] = if i == j { n as f64 + 1. } else { 1. };
         }
         factor
     }
@@ -470,10 +491,14 @@ mod tests {
         let short = [10; 13];
         let after = |width| [&[width][..], &short].concat();
         for widths in [after(1), after(10), vec![40]] {
-            assert!(!full(&widths).factorize(0., expired), "{widths:?}");
+            assert_eq!(
+                full(&widths).factorize(0., expired),
+                Err(FactorError::TimeLimit),
+                "{widths:?}"
+            );
 
             let mut factor = full(&widths);
-            assert!(factor.factorize(0., Deadline(None)));
+            assert_eq!(factor.factorize(0., Deadline(None)), Ok(()));
             // The sum of each row is `2 n`.
             let n = factor.x.len();
             let mut x = vec![2. * n as f64; n];
@@ -481,6 +506,6 @@ mod tests {
             assert!(x.iter().all(|x| (x - 1.).abs() < 1e-13), "{widths:?}");
         }
         // Short ones do not look at it.
-        assert!(full(&short[1..]).factorize(0., expired));
+        assert_eq!(full(&short[1..]).factorize(0., expired), Ok(()));
     }
 }

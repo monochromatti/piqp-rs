@@ -3,7 +3,7 @@
 use crate::Error;
 use crate::vector::larger;
 use std::iter::zip;
-use std::ops::Range;
+use std::ops::{Deref, Range};
 
 /// A sparse matrix in compressed sparse column form.
 ///
@@ -108,8 +108,9 @@ impl CscMatrix {
         (out, position)
     }
 
-    /// The entries on and above the diagonal.
-    pub(crate) fn upper_triangle(&self) -> Self {
+    /// The entries on and above the diagonal of a square matrix.
+    pub(crate) fn upper_triangle(&self) -> UpperTriangular {
+        debug_assert_eq!(self.nrows, self.ncols);
         let mut out = Self::zeros(self.nrows, self.ncols);
         out.row_idx.reserve(self.nnz());
         out.values.reserve(self.nnz());
@@ -120,7 +121,7 @@ impl CscMatrix {
             }
             out.col_ptr[j + 1] = out.nnz();
         }
-        out
+        UpperTriangular(out)
     }
 
     /// The transposed pattern with zero values, and the position in it of each entry.
@@ -239,29 +240,6 @@ impl CscMatrix {
         }
     }
 
-    /// `out += scale * S * x` for the symmetric matrix `S` whose upper
-    /// triangle is `self`.
-    pub(crate) fn add_symmetric_mul(&self, scale: f64, x: &[f64], out: &mut [f64]) {
-        for (j, w) in self.col_ptr.windows(2).enumerate() {
-            let xj = scale * x[j];
-            let (mut rows, mut values) = (&self.row_idx[w[0]..w[1]], &self.values[w[0]..w[1]]);
-            // The diagonal comes last. It counts once.
-            if let (Some((&i, above)), Some((v, values_above))) =
-                (rows.split_last(), values.split_last())
-                && i == j
-            {
-                out[j] += v * xj;
-                (rows, values) = (above, values_above);
-            }
-            let mut sum = 0.;
-            for (&i, &v) in zip(rows, values) {
-                out[i] += v * xj;
-                sum += v * x[i];
-            }
-            out[j] += scale * sum;
-        }
-    }
-
     /// `out += self * x` and `out_t = selfᵀ * x_t` in one pass.
     pub(crate) fn mul_both(&self, x: &[f64], out: &mut [f64], x_t: &[f64], out_t: &mut [f64]) {
         for (w, (&xj, out_t)) in zip(self.col_ptr.windows(2), zip(x, out_t)) {
@@ -300,6 +278,61 @@ impl CscMatrix {
                 norm = larger(norm, size);
             }
             *col_norm = norm;
+        }
+    }
+}
+
+/// The upper triangle (`i ≤ j`) of a square symmetric [`CscMatrix`].
+#[derive(Clone, Debug)]
+#[repr(transparent)]
+pub(crate) struct UpperTriangular(CscMatrix);
+
+impl Deref for UpperTriangular {
+    type Target = CscMatrix;
+
+    #[inline]
+    fn deref(&self) -> &CscMatrix {
+        &self.0
+    }
+}
+
+impl UpperTriangular {
+    /// The zero upper triangle holding the given `(row, column)` places with `row ≤ column`,
+    /// and the position of each place among its entries.
+    pub fn from_places(n: usize, places: Vec<(usize, usize)>) -> (Self, Vec<usize>) {
+        debug_assert!(places.iter().all(|&(i, j)| i <= j && j < n));
+        let (matrix, position) = CscMatrix::from_places(n, n, places);
+        (Self(matrix), position)
+    }
+
+    pub fn values_mut(&mut self) -> &mut [f64] {
+        self.0.values_mut()
+    }
+
+    /// Scales symmetrically to `factor * D * S * D`.
+    pub fn scale(&mut self, factor: f64, factors: &[f64]) {
+        self.0.scale(factor, factors, factors);
+    }
+
+    /// `out += scale * S * x` for the symmetric matrix `S` whose upper triangle is `self`.
+    pub fn add_symmetric_mul(&self, scale: f64, x: &[f64], out: &mut [f64]) {
+        for (j, w) in self.0.col_ptr.windows(2).enumerate() {
+            let xj = scale * x[j];
+            let (mut rows, mut values) = (&self.0.row_idx[w[0]..w[1]], &self.0.values[w[0]..w[1]]);
+            // The diagonal comes last. It counts once.
+            if let (Some((&i, above)), Some((v, values_above))) =
+                (rows.split_last(), values.split_last())
+                && i == j
+            {
+                out[j] += v * xj;
+                (rows, values) = (above, values_above);
+            }
+            let mut sum = 0.;
+            for (&i, &v) in zip(rows, values) {
+                out[i] += v * xj;
+                sum += v * x[i];
+            }
+            out[j] += scale * sum;
         }
     }
 }
@@ -344,7 +377,7 @@ mod tests {
 
     #[test]
     fn symmetric_product_uses_both_triangles() {
-        let u = CscMatrix::from_rows(&[[2., 1.], [0., 5.]]);
+        let u = CscMatrix::from_rows(&[[2., 1.], [0., 5.]]).upper_triangle();
         let mut y = vec![0.; 2];
         u.add_symmetric_mul(1., &[3., 4.], &mut y);
         assert_eq!(y, [10., 23.]);

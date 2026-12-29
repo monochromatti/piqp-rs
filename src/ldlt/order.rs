@@ -15,7 +15,7 @@
 //!   [`KktForm::CondenseAll`](crate::KktForm::CondenseAll).
 
 use crate::Error;
-use crate::sparse::CscMatrix;
+use crate::sparse::UpperTriangular;
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::sparse::SymbolicSparseColMatRef;
 use faer::sparse::linalg::amd;
@@ -28,8 +28,8 @@ const VARIABLES_PER_ROW: usize = 4;
 /// default of 10 is slow if there are many nodes just below that limit.
 const DENSE: f64 = 5.;
 
-/// Chooses the order for a symmetric matrix, given by its upper triangle.
-pub(super) fn elimination_order(upper: &CscMatrix) -> Result<Vec<u32>, Error> {
+/// Chooses the order for a symmetric matrix.
+pub(super) fn elimination_order(upper: &UpperTriangular) -> Result<Vec<u32>, Error> {
     let n = upper.ncols();
     let mut order = leaves(upper);
     let mut stays = vec![true; n];
@@ -86,7 +86,7 @@ pub(super) fn elimination_order(upper: &CscMatrix) -> Result<Vec<u32>, Error> {
 }
 
 /// The nodes that have at most one neighbour when all before them are gone.
-fn leaves(upper: &CscMatrix) -> Vec<u32> {
+fn leaves(upper: &UpperTriangular) -> Vec<u32> {
     // The exclusive or of the neighbours of a node with one neighbour is that one.
     let mut neighbours = vec![(0u32, 0u32); upper.ncols()];
     for (i, j, _) in upper.entries().filter(|&(i, j, _)| i != j) {
@@ -138,7 +138,7 @@ mod tests {
     use super::*;
 
     fn order(n: usize, edges: &[(usize, usize)]) -> Vec<u32> {
-        let (upper, _) = CscMatrix::from_places(n, n, edges.to_vec());
+        let (upper, _) = UpperTriangular::from_places(n, edges.to_vec());
         let order = elimination_order(&upper).unwrap();
         let mut sorted = order.clone();
         sorted.sort_unstable();
