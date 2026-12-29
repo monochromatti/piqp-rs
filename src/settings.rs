@@ -35,8 +35,13 @@ pub struct Settings {
     pub eps_dual_infeasible: f64,
     /// Newton steps before giving up.
     pub max_iter: usize,
-    /// When to give up. The solver looks at the clock before each Newton step, so
-    /// it can end one step late. Setting up a problem is not interrupted.
+    /// When to give up. [`Solver::new`](crate::Solver::new) then returns
+    /// [`Error::TimeLimit`], and a solve ends with
+    /// [`Status::TimeLimit`](crate::Status::TimeLimit).
+    ///
+    /// The solver looks at the clock between the stages of the setup, before each
+    /// Newton step and often within long factorizations. An
+    /// [update](crate::Solver::update) is not interrupted.
     pub deadline: Option<Instant>,
     /// Whether [`Solver::solve`](crate::Solver::solve) starts from the last solution.
     /// This saves iterations when a problem differs little from the previous one.
@@ -61,6 +66,26 @@ pub struct Settings {
     /// Whether to refine every linear solve. Otherwise refinement starts after
     /// the first failed factorization.
     pub always_refine: bool,
+}
+
+/// The end of [`Settings::deadline`], if there is one.
+#[derive(Clone, Copy)]
+pub(crate) struct Deadline(pub Option<Instant>);
+
+impl Deadline {
+    /// Does not look at the clock without a deadline.
+    #[inline]
+    pub fn passed(self) -> bool {
+        self.0.is_some_and(|end| Instant::now() >= end)
+    }
+
+    pub fn check(self) -> Result<(), Error> {
+        if self.passed() {
+            Err(Error::TimeLimit)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 impl Default for Settings {

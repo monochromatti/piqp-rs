@@ -19,6 +19,7 @@
 use super::dense::{self, NARROW, TARGETS, columns, row_product};
 use super::pattern::{Pattern, Shape, inverse};
 use crate::Error;
+use crate::settings::Deadline;
 use std::array::from_fn;
 use std::iter::zip;
 
@@ -63,6 +64,10 @@ pub(super) struct Factor {
     work: Vec<f64>,
     x: Vec<f64>,
 }
+
+/// From this number of rows below a block on, looking at the clock takes little of the
+/// time that its elimination does.
+const LONG: usize = 128;
 
 /// Calls a function of [`Run`] with the width and the length of its blocks. Literals for
 /// small shapes let the compiler unroll the loops.
@@ -189,8 +194,8 @@ impl Factor {
         &mut self.values
     }
 
-    /// Returns false if a pivot is zero or not finite.
-    pub fn factorize(&mut self) -> bool {
+    /// Returns false if a pivot is zero or not finite, or if the deadline passes.
+    pub fn factorize(&mut self, deadline: Deadline) -> bool {
         let Self {
             runs,
             targets,
@@ -200,15 +205,13 @@ impl Factor {
             work,
             ..
         } = self;
-        let mut regular = true;
-        for run in runs.iter() {
-            regular &= with_shape!(
+        runs.iter().all(|run| {
+            with_shape!(
                 run,
-                eliminate(values, targets, places),
-                run.eliminate_wide(values, targets, places, scaled, work)
-            );
-        }
-        regular
+                eliminate(values, targets, places, deadline),
+                run.eliminate_wide(values, targets, places, [scaled, work], deadline)
+            )
+        })
     }
 
     /// Replaces the right-hand side `b` by the solution.
@@ -279,10 +282,14 @@ impl Run {
         values: &mut [f64],
         targets: &[Target],
         places: &[u32],
+        deadline: Deadline,
     ) -> bool {
         let height = W + length;
         let mut regular = true;
         for start in self.starts() {
+            if length >= LONG && deadline.passed() {
+                return false;
+            }
             let end = start.entries + W * height;
             let (block, later) = values[start.entries..].split_at_mut(W * height);
             regular &= dense::eliminate_panel(block, height, 0, W);
@@ -304,8 +311,8 @@ impl Run {
         values: &mut [f64],
         targets: &[Target],
         places: &[u32],
-        scaled: &mut [f64],
-        work: &mut [f64],
+        [scaled, work]: [&mut [f64]; 2],
+        deadline: Deadline,
     ) -> bool {
         let Shape { width, length, .. } = self.shape;
         let height = width + length;
@@ -313,9 +320,12 @@ impl Run {
         for start in self.starts() {
             let end = start.entries + width * height;
             let (block, later) = values[start.entries..].split_at_mut(width * height);
-            regular &= dense::eliminate(block, width, height, scaled, work);
+            regular &= dense::eliminate(block, width, height, scaled, work, deadline);
             let targets = &targets[start.rows..][..length];
             for (group, targets) in targets.chunks(TARGETS).enumerate() {
+                if length >= LONG && deadline.passed() {
+                    return false;
+                }
                 let first = width + group * TARGETS;
                 let count = targets.len();
                 dense::outer_product(block, width, height, first, count, scaled, work);

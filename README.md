@@ -150,7 +150,7 @@ iterations and the time per period, including the update:
 | `eps_abs`, `eps_rel` | `1e-8`, `1e-9` | Error allowed in the constraints and the gradient. |
 | `eps_gap_abs`, `eps_gap_rel` | `1e-8`, `1e-9` | Difference allowed between the primal and dual objectives. |
 | `max_iter` | `250` | Iterations before giving up. |
-| `deadline` | `None` | When to give up, checked before each iteration. |
+| `deadline` | `None` | When to give up, checked during setup, iterations and long factorizations. |
 | `warm_start` | `false` | Whether `solve` starts from the last solution. |
 | `kkt_form` | `Full` | Which multipliers are eliminated from the linear systems. |
 
@@ -190,7 +190,8 @@ with much fill in the factorization are often much faster:
   iteration limit.
 - Rounding errors decide the number of iterations of a few hard problems, and
   whether they are solved at all. When `tau` changes by up to 0.0015, 89 to 91
-  linear programs are solved, but not always the same ones.
+  linear programs are solved, but not always the same ones. Of the quadratic
+  programs, BOYD2 is this sensitive.
 - Of the 29 infeasible Netlib problems, 26 are recognized as infeasible and two,
   cplex1 and gran, as unbounded. The problem cplex2 reaches the iteration limit. The
   C++ solver gives the same answers, except that gran reaches the limit.

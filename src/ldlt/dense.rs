@@ -16,6 +16,7 @@
 //! Few columns take short loops, which the compiler unrolls for a literal number of
 //! columns. For many columns, `faer` computes the products.
 
+use crate::settings::Deadline;
 use faer::linalg::matmul::matmul;
 use faer::{Accum, MatMut, MatRef, Par};
 use std::array::from_fn;
@@ -65,18 +66,23 @@ fn subtract_scaled(out: &mut [f64], factor: f64, v: &[f64]) {
     }
 }
 
-/// Eliminates the columns of a block. Returns whether all pivots are regular.
+/// Eliminates the columns of a block. Returns false if a pivot is zero or not finite, or
+/// if the deadline passes.
 pub(super) fn eliminate(
     block: &mut [f64],
     width: usize,
     height: usize,
     scaled: &mut [f64],
     work: &mut [f64],
+    deadline: Deadline,
 ) -> bool {
     let mut regular = true;
     for start in (0..width).step_by(PANEL) {
         let end = (start + PANEL).min(width);
         if start > 0 {
+            if deadline.passed() {
+                return false;
+            }
             let (left, panel) = block.split_at_mut(start * height);
             let (rows, targets) = (height - start, end - start);
             outer_product(left, start, height, start, targets, scaled, work);

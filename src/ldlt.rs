@@ -16,6 +16,7 @@ mod order;
 mod pattern;
 
 use crate::Error;
+use crate::settings::Deadline;
 use crate::sparse::CscMatrix;
 use factor::Factor;
 use order::elimination_order;
@@ -28,12 +29,16 @@ impl Ldlt {
     /// Orders and analyses the pattern of a symmetric matrix, given by its
     /// upper triangle, and allocates all memory. Also returns the place of each
     /// entry of the pattern among the [values](Self::values_mut).
-    pub fn new(upper: &CscMatrix) -> Result<(Self, Vec<u32>), Error> {
+    pub fn new(upper: &CscMatrix, deadline: Deadline) -> Result<(Self, Vec<u32>), Error> {
         if u32::try_from(upper.nnz()).is_err() {
             let message = "the matrix has more than 2³² entries";
             return Err(Error::Factorization(message.into()));
         }
-        let pattern = Pattern::new(upper, &elimination_order(upper)?);
+        deadline.check()?;
+        let order = elimination_order(upper)?;
+        deadline.check()?;
+        let pattern = Pattern::new(upper, &order);
+        deadline.check()?;
         let entries = upper.entries().map(|(i, j, _)| (i, j));
         let (factor, places) = Factor::new(pattern, entries)?;
         Ok((Self(factor), places))
@@ -45,9 +50,10 @@ impl Ldlt {
         self.0.values_mut()
     }
 
-    /// Computes `L` and `D` from the values. Returns false if a pivot is zero.
-    pub fn factorize(&mut self) -> bool {
-        self.0.factorize()
+    /// Computes `L` and `D` from the values. Returns false if a pivot is zero or
+    /// the deadline passes.
+    pub fn factorize(&mut self, deadline: Deadline) -> bool {
+        self.0.factorize(deadline)
     }
 
     /// Replaces the right-hand side `b` by the solution.
@@ -110,7 +116,7 @@ mod tests {
         for (&place, v) in places.iter().zip(entries) {
             values[place as usize] = *v;
         }
-        factors.factorize()
+        factors.factorize(Deadline(None))
     }
 
     #[test]
@@ -126,7 +132,7 @@ mod tests {
             gaps,
         ] {
             let n = matrix.ncols();
-            let (mut factors, places) = Ldlt::new(&matrix).unwrap();
+            let (mut factors, places) = Ldlt::new(&matrix, Deadline(None)).unwrap();
             assert!(factorize(&mut factors, &places, matrix.values()));
             let b: Vec<f64> = (0..n).map(|i| (i as f64).sin()).collect();
             let mut x = b.clone();
@@ -140,7 +146,7 @@ mod tests {
     #[test]
     fn refactorization_uses_the_new_values() {
         let mut matrix = sample(30, 10);
-        let (mut factors, places) = Ldlt::new(&matrix).unwrap();
+        let (mut factors, places) = Ldlt::new(&matrix, Deadline(None)).unwrap();
         assert!(factorize(&mut factors, &places, matrix.values()));
         for (k, v) in matrix.values_mut().iter_mut().enumerate() {
             *v *= 1. + 0.1 * (k as f64).cos();
@@ -157,7 +163,7 @@ mod tests {
     fn a_zero_pivot_is_reported_and_leaves_the_storage_usable() {
         // [1 1; 1 1] is singular, [1 1; 1 3] is not.
         let matrix = CscMatrix::from_rows(&[[1., 1.], [0., 1.]]);
-        let (mut factors, places) = Ldlt::new(&matrix).unwrap();
+        let (mut factors, places) = Ldlt::new(&matrix, Deadline(None)).unwrap();
         assert!(!factorize(&mut factors, &places, &[1., 1., 1.]));
         assert!(factorize(&mut factors, &places, &[1., 1., 3.]));
         let mut x = vec![3., 5.];

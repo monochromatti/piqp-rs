@@ -20,12 +20,12 @@ mod start;
 
 use crate::kkt::KktSystem;
 use crate::scaled::{Point, Quality, ScaledProblem, Violation};
+use crate::settings::Deadline;
 use crate::solution::check_guess;
 use crate::vector::{dot, longest_step};
 use crate::{Error, Info, Problem, Settings, Solution, Status};
 use std::iter::zip;
 use std::mem::replace;
-use std::time::Instant;
 
 /// A problem prepared for repeated solves.
 ///
@@ -165,11 +165,15 @@ const STUCK: f64 = 1e-6;
 const FACTORIZATIONS: usize = 10;
 
 impl Solver {
-    /// Checks and prepares a problem.
+    /// Checks and prepares a problem. Returns [`Error::TimeLimit`] if
+    /// [`Settings::deadline`] passes before that is done.
     pub fn new(problem: &Problem, settings: Settings) -> Result<Self, Error> {
         settings.validate()?;
+        let deadline = Deadline(settings.deadline);
+        deadline.check()?;
         let scaled = ScaledProblem::new(problem, &settings)?;
-        let kkt = KktSystem::new(&scaled, settings.kkt_form)?;
+        let kkt = KktSystem::new(&scaled, settings.kkt_form, deadline)?;
+        deadline.check()?;
         // A clone would not keep the memory reserved for more limits.
         let point = || Point::new(&scaled);
         Ok(Self {
@@ -293,9 +297,12 @@ impl Solver {
         }
         if status == Status::NumericalFailure {
             self.state = State::new(&self.settings, self.state.iterations);
-            if self.cold_start() {
-                status = self.iterate(false);
-            }
+            status = if self.cold_start() {
+                self.iterate(false)
+            } else {
+                self.evaluate();
+                self.failure()
+            };
         }
         self.problem.store(&self.point, &mut self.solution);
         self.solution.status = status;
@@ -314,7 +321,7 @@ impl Solver {
             return Status::Solved;
         }
         for step in 1..=settings.max_iter - self.state.iterations {
-            if settings.deadline.is_some_and(|end| Instant::now() >= end) {
+            if self.deadline().passed() {
                 return Status::TimeLimit;
             }
             self.state.iterations += 1;
@@ -331,7 +338,8 @@ impl Solver {
                 self.state.stalled = [0; 2];
             }
             if !self.factorized(|solver| solver.newton_step(mu)) {
-                return Status::NumericalFailure;
+                self.state.iterations -= 1;
+                return self.failure();
             }
             self.move_point();
             self.evaluate();
@@ -403,16 +411,34 @@ impl Solver {
         products > 0. && products < STUCK * allowed && now.gap.size > 0.5 * last.gap.size
     }
 
+    fn deadline(&self) -> Deadline {
+        Deadline(self.settings.deadline)
+    }
+
+    /// Why there was no [step](Self::factorized).
+    fn failure(&self) -> Status {
+        if self.deadline().passed() {
+            Status::TimeLimit
+        } else {
+            Status::NumericalFailure
+        }
+    }
+
     /// Factorizes at the current point and runs `solve`. If either fails, starts
-    /// to refine linear solves, and then strengthens the proximal terms.
+    /// to refine linear solves, and then strengthens the proximal terms. Gives up when
+    /// the deadline passes, which also ends a factorization.
     fn factorized(&mut self, solve: impl Fn(&mut Self) -> bool) -> bool {
         for _ in 0..FACTORIZATIONS {
             let (weights, refine) = (self.state.weights, self.state.refine);
-            let factorized = self
-                .kkt
-                .factorize(&self.problem, &self.point, weights, refine);
+            let deadline = self.deadline();
+            let factorized =
+                self.kkt
+                    .factorize(&self.problem, &self.point, weights, refine, deadline);
             if factorized && solve(self) {
                 return true;
+            }
+            if deadline.passed() {
+                return false;
             }
             if refine {
                 self.state.weights = weights.map(|weight| 100. * weight);

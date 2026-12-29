@@ -50,6 +50,7 @@
 use crate::Error;
 use crate::ldlt::Ldlt;
 use crate::scaled::{Point, ScaledProblem};
+use crate::settings::Deadline;
 use crate::sparse::CscMatrix;
 use crate::vector::{add_scaled, all_finite, dot, largest, scale};
 use std::iter::zip;
@@ -133,7 +134,8 @@ pub(crate) struct KktSystem {
 }
 
 impl KktSystem {
-    pub fn new(problem: &ScaledProblem, form: KktForm) -> Result<Self, Error> {
+    pub fn new(problem: &ScaledProblem, form: KktForm, deadline: Deadline) -> Result<Self, Error> {
+        deadline.check()?;
         let (n, p, m) = (problem.n, problem.p, problem.m);
         let (y, force, kept) = match form {
             KktForm::Full => (0..p, p..p + m, p + m),
@@ -154,9 +156,10 @@ impl KktSystem {
             *end = terms.len();
         }
         terms.extend((0..n + kept).map(|k| (k, k)));
+        deadline.check()?;
 
         let (pattern, position) = CscMatrix::from_places(n + kept, n + kept, terms);
-        let (factors, place) = Ldlt::new(&pattern)?;
+        let (factors, place) = Ldlt::new(&pattern, deadline)?;
         let places: Vec<u32> = position.into_iter().map(|k| place[k]).collect();
         let block = |range: Range<usize>, places: &[u32]| {
             let eliminated = range.end > kept;
@@ -216,13 +219,14 @@ impl KktSystem {
 
     /// Factorizes the matrix at a point. With `shifted`, a small multiple of the
     /// identity makes the pivots safer, and `solve` refines its solutions.
-    /// Returns false if a pivot vanishes.
+    /// Returns false if a pivot vanishes or the deadline passes.
     pub fn factorize(
         &mut self,
         problem: &ScaledProblem,
         point: &Point,
         [rho, delta]: [f64; 2],
         shifted: bool,
+        deadline: Deadline,
     ) -> bool {
         self.s.clone_from(&point.s);
         self.z_inverse.clear();
@@ -247,7 +251,13 @@ impl KktSystem {
         self.shift = if shifted { 1e-8 } else { 0. };
 
         let matrix = self.factors.values_mut();
-        matrix.fill(0.);
+        // This takes long for a large factor, above all the first time.
+        for part in matrix.chunks_mut(1 << 20) {
+            if deadline.passed() {
+                return false;
+            }
+            part.fill(0.);
+        }
         for (&place, v) in zip(&self.hessian, problem.hessian.values()) {
             matrix[place as usize] = *v;
         }
@@ -283,7 +293,7 @@ impl KktSystem {
                 }
             }
         }
-        self.factors.factorize()
+        self.factors.factorize(deadline)
     }
 
     /// Solves for the step. Returns false if it is not finite or, with `checked`, if
