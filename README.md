@@ -166,7 +166,7 @@ The comparison uses the [C++ solver](https://github.com/PREDICT-EPFL/piqp), vers
 | Test set | Problems | Solved | Solved by C++ | Time relative to C++ |
 | --- | ---: | ---: | ---: | ---: |
 | Maros–Mészáros (quadratic) | 138 | **138** | **138** | 0.83 |
-| Netlib (linear) | 94 | **89** | 86 | 0.88 |
+| Netlib (linear) | 94 | **91** | 86 | 0.88 |
 
 The last column is the geometric mean over the problems that both solve. Problems
 that take the C++ solver less than 10 ms take about as long here. Large problems
@@ -186,16 +186,15 @@ with much fill in the factorization are often much faster:
 - All 138 quadratic objectives agree with the C++ solver to a relative $10^{-6}$. On
   the linear programs 80bau3b, finnis, pilot and stair the two differ, and
   piqp-rs agrees with the HiGHS solver.
-- The linear programs greenbea, pilot, pilot-ja, pilot-we and pilot87 reach the
-  iteration limit.
+- The linear programs greenbea, pilot-ja and pilot87 reach the iteration limit.
 - Rounding errors decide the number of iterations of a few hard problems, and
   whether they are solved at all. When `tau` changes by up to 0.0015, 88 to 91
   linear programs are solved, but not always the same ones. Of the quadratic
-  programs, BOYD2 is this sensitive.
-- Of the 29 infeasible Netlib problems, 26 are recognized as infeasible and two,
-  cplex1 and gran, as unbounded. The problem cplex2 reaches the iteration limit. The
-  C++ solver gives the same answers, except that gran reaches the limit. With a
-  slightly different `tau`, gosh and gran sometimes reach it here too.
+  programs, BOYD2 is the most sensitive: it takes 82 to 161 iterations.
+- Of the 29 infeasible Netlib problems, 26 are recognized as infeasible and one,
+  cplex1, as unbounded. The problems cplex2 and gran reach the iteration limit. The
+  C++ solver gives the same answers. With a slightly different `tau`, gosh sometimes
+  reaches the limit too, and gran is sometimes called unbounded.
 - Times were measured once and depend on the machine.
   [CONTRIBUTING.md](CONTRIBUTING.md#benchmarks) shows how to repeat them.
 
