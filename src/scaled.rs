@@ -31,7 +31,7 @@ pub(crate) use optimality::{Quality, Violation};
 use std::iter::zip;
 
 /// Whether a finite limit is a lower (`-1`) or upper (`+1`) bound.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(transparent)]
 struct Sign(f32);
 
@@ -48,7 +48,7 @@ pub(crate) enum LimitTarget {
 }
 
 /// One finite limit of a row.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Limit {
     // Every step reads all limits several times, so they are small.
     row: u32,
@@ -135,6 +135,14 @@ impl<S> Point<S> {
 pub(crate) struct RowBuffers {
     pub net: Vec<f64>,
     pub values: Vec<f64>,
+}
+
+/// What changed in the scaled data that the KKT system caches.
+#[must_use]
+pub(crate) enum ProblemChange {
+    VectorsOnly,
+    LimitLayout,
+    Matrices,
 }
 
 #[derive(Clone, Debug)]
@@ -226,8 +234,12 @@ impl ScaledProblem {
         Ok(scaled)
     }
 
-    /// Takes new values for the same patterns, and scales them afresh.
-    pub fn update(&mut self, problem: &Problem, settings: &ValidatedSettings) -> Result<(), Error> {
+    /// Applies new data with the original sparsity patterns.
+    pub fn update(
+        &mut self,
+        problem: &Problem,
+        settings: &ValidatedSettings,
+    ) -> Result<ProblemChange, Error> {
         problem.validate()?;
         let next = [("P", &problem.p), ("A", &problem.a), ("G", &problem.g)];
         for (original, (name, matrix)) in zip(&self.original, next) {
@@ -236,14 +248,22 @@ impl ScaledProblem {
             }
         }
         let same = zip(&self.original, next).all(|(old, (_, new))| old.values() == new.values());
-        if !same || self.equilibrated != Some(settings.scaling_iter) || settings.scale_cost {
+        let reuse =
+            same && self.equilibrated == Some(settings.scaling_iter) && !settings.scale_cost;
+        if !reuse {
             for (original, (_, matrix)) in zip(&mut self.original, next) {
                 original.values_mut().copy_from_slice(matrix.values());
             }
             self.set_matrices(settings, &problem.c);
         }
-        self.set_vectors(problem);
-        Ok(())
+        let same_limits = self.set_vectors(problem);
+        Ok(if !reuse {
+            ProblemChange::Matrices
+        } else if !same_limits {
+            ProblemChange::LimitLayout
+        } else {
+            ProblemChange::VectorsOnly
+        })
     }
 
     /// Scales the original matrices.
@@ -279,13 +299,14 @@ impl ScaledProblem {
         }
     }
 
-    fn set_vectors(&mut self, problem: &Problem) {
+    /// Returns whether every finite limit kept its row and sign.
+    fn set_vectors(&mut self, problem: &Problem) -> bool {
         for (c, (next, d)) in zip(&mut self.c, zip(&problem.c, &self.d)) {
             *c = next * d * self.gamma;
         }
         self.b.copy_from_slice(&problem.b);
         multiply(&mut self.b, &self.e);
-        self.limits.clear();
+        let mut unchanged = true;
         self.h.clear();
         self.limit_f.clear();
         self.limit_f_inverse.clear();
@@ -299,10 +320,17 @@ impl ScaledProblem {
                     if row < self.m {
                         inequality_limits += 1;
                     }
-                    self.limits.push(Limit {
+                    let limit = Limit {
                         row: row as u32,
                         sign,
-                    });
+                    };
+                    if let Some(old) = self.limits.get_mut(self.h.len()) {
+                        unchanged &= *old == limit;
+                        *old = limit;
+                    } else {
+                        unchanged = false;
+                        self.limits.push(limit);
+                    }
                     self.h.push(f64::from(sign.0) * value * f);
                     self.limit_f.push(*f);
                     self.limit_f_inverse.push(inverse);
@@ -312,6 +340,9 @@ impl ScaledProblem {
         self.inequality_limits = inequality_limits;
         self.size_c = self.dual_norm(&self.c);
         self.size_bh = self.primal_norm(&self.b, &self.h);
+        unchanged &= self.limits.len() == self.h.len();
+        self.limits.truncate(self.h.len());
+        unchanged
     }
 
     /// Finds the factors for the matrices, which still are those of the caller.

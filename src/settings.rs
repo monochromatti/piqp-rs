@@ -127,14 +127,35 @@ impl std::ops::Deref for ValidatedSettings {
 }
 
 impl ValidatedSettings {
+    /// Largest error in units of the corresponding stopping tolerance.
+    pub fn error_ratio(&self, q: &Quality) -> f64 {
+        let scaled = |v: Violation| v.size / self.allowed(v);
+        let gap = if self.check_duality_gap {
+            q.gap.size / self.allowed_gap(q)
+        } else {
+            0.
+        };
+        crate::vector::largest(&[scaled(q.primal), scaled(q.dual), gap])
+    }
+
     /// Whether a point is close enough to a solution.
     pub fn accepts(&self, quality: &Quality) -> bool {
-        self.accurate(quality.primal)
+        // Scaling finite inputs can overflow. In particular, infinity <= infinity
+        // must never count as satisfying a relative tolerance.
+        quality.mu.is_finite()
+            && quality.primal_objective.is_finite()
+            && quality.dual_objective.is_finite()
+            && quality.gap.size.is_finite()
+            && quality.gap.terms.is_finite()
+            && self.accurate(quality.primal)
             && self.accurate(quality.dual)
             && (!self.check_duality_gap || quality.gap.size <= self.allowed_gap(quality))
     }
     pub fn accurate(&self, error: Violation) -> bool {
-        error.size <= self.eps_abs + self.eps_rel * error.terms
+        error.size.is_finite() && error.terms.is_finite() && error.size <= self.allowed(error)
+    }
+    fn allowed(&self, error: Violation) -> f64 {
+        self.eps_abs + self.eps_rel * error.terms
     }
     pub fn allowed_gap(&self, quality: &Quality) -> f64 {
         self.eps_gap_abs + self.eps_gap_rel * quality.gap.terms
@@ -169,5 +190,49 @@ impl Settings {
             return Err(Error::Setting("tau", "must be less than one"));
         }
         Ok(ValidatedSettings(self))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prediction_uses_the_enabled_stopping_tolerances() {
+        let settings = Settings {
+            eps_abs: 1.,
+            eps_rel: 0.5,
+            eps_gap_abs: 2.,
+            eps_gap_rel: 0.5,
+            ..Settings::default()
+        };
+        let q = Quality {
+            primal: Violation {
+                size: 4.,
+                terms: 2.,
+            },
+            dual: Violation {
+                size: 9.,
+                terms: 4.,
+            },
+            gap: Violation {
+                size: 20.,
+                terms: 6.,
+            },
+            ..Quality::default()
+        };
+        assert_eq!(settings.validate().unwrap().error_ratio(&q), 4.);
+        let no_gap = Settings {
+            check_duality_gap: false,
+            ..settings
+        }
+        .validate()
+        .unwrap();
+        assert_eq!(no_gap.error_ratio(&q), 3.);
+        let q = Quality {
+            dual: Violation::default(),
+            ..q
+        };
+        assert_eq!(no_gap.error_ratio(&q), 2.);
     }
 }

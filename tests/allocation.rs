@@ -73,6 +73,8 @@ fn updates_and_solves_allocate_nothing() {
                     warm_start: true,
                     ..settings
                 };
+                let mut nearby = first.clone();
+                nearby.c[0] += 0.0001;
                 let before = ALLOCATIONS.load(Ordering::Relaxed);
                 let solved = [
                     solver.solve().status,
@@ -86,9 +88,13 @@ fn updates_and_solves_allocate_nothing() {
                         solver.update(&first).unwrap();
                         solver.solve().status
                     },
+                    {
+                        solver.update(&nearby).unwrap();
+                        solver.solve().status
+                    },
                 ];
                 let after = ALLOCATIONS.load(Ordering::Relaxed);
-                assert_eq!(solved, [Status::Solved; 4]);
+                assert_eq!(solved, [Status::Solved; 5]);
                 assert_eq!(after - before, 0, "{kkt_form:?}, dense {dense}");
             }
         }

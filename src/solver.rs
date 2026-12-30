@@ -20,7 +20,7 @@ mod start;
 
 use crate::kkt::{KktSystem, Shift, SolveCheck};
 use crate::ldlt::FactorError;
-use crate::scaled::{Point, Quality, RowBuffers, ScaledProblem, Violation};
+use crate::scaled::{Point, ProblemChange, Quality, RowBuffers, ScaledProblem, Violation};
 use crate::settings::ValidatedSettings;
 use crate::solution::check_guess;
 use crate::vector::{dot, longest_step};
@@ -42,6 +42,11 @@ impl From<FactorError> for Status {
 enum Start {
     Cold,
     Warm,
+}
+
+enum Guess {
+    Supplied,
+    PreviousSolution,
 }
 
 /// A boolean paired between the two proximal terms: `dual` for the variables (`ρ`,
@@ -125,6 +130,9 @@ pub struct Solver {
     /// Values for each row of `G` and each variable. Work space.
     rows: RowBuffers,
     state: State,
+    /// Length of the last successful Newton iteration sequence. A prediction
+    /// that solves the problem preserves this estimate of the work it saved.
+    previous_steps: usize,
 }
 
 /// The numbers that change during a solve.
@@ -272,6 +280,7 @@ impl Solver {
                 values: vec![0.; rows],
             },
             state: State::new(&settings, 0),
+            previous_steps: 1,
             problem: scaled,
         })
     }
@@ -281,8 +290,12 @@ impl Solver {
     /// infinite and the other way around. After an error, the previous problem
     /// remains.
     pub fn update(&mut self, problem: &Problem) -> Result<(), Error> {
-        self.problem.update(problem, &self.settings)?;
-        self.kkt.update(&self.problem);
+        match self.problem.update(problem, &self.settings)? {
+            ProblemChange::VectorsOnly => return Ok(()),
+            ProblemChange::LimitLayout => self.kkt.invalidate_factors(),
+            ProblemChange::Matrices => self.kkt.update_matrices(&self.problem),
+        }
+        self.previous_steps = 1;
         self.point.resize(&self.problem);
         self.center.resize(&self.problem);
         self.residual.resize(&self.problem);
@@ -310,15 +323,13 @@ impl Solver {
 
     /// Solves the current problem from the standard starting point. With
     /// [`Settings::warm_start`], starts from the last solution instead, if there is
-    /// one.
+    /// one. If the scaled matrices and which bounds are finite stay the same,
+    /// the previous factors can predict a solution even when bound values change.
+    /// Prediction passes use linear solves but do not count as Newton steps in
+    /// [`Info::iterations`] or [`Settings::max_iter`].
     pub fn solve(&mut self) -> &Solution {
-        let start = if self.settings.warm_start && self.solution.status == Status::Solved {
-            self.problem.load(&self.solution, &mut self.point);
-            Start::Warm
-        } else {
-            Start::Cold
-        };
-        self.run(start)
+        let previous = self.settings.warm_start && self.solution.status == Status::Solved;
+        self.run(previous.then_some(Guess::PreviousSolution))
     }
 
     /// Solves the current problem from the solution of a similar one. A close guess
@@ -333,7 +344,7 @@ impl Solver {
         let ScaledProblem { n, p, m, .. } = self.problem;
         guess.check_guess(n, p, m)?;
         self.problem.load(guess, &mut self.point);
-        Ok(self.run(Start::Warm))
+        Ok(self.run(Some(Guess::Supplied)))
     }
 
     /// Like [`solve_from`](Self::solve_from), but from the variables alone. The
@@ -357,7 +368,7 @@ impl Solver {
         self.problem.load_x(x, &mut self.point);
         self.state = State::new(&self.settings, 0);
         self.estimate_multipliers();
-        Ok(self.run(Start::Warm))
+        Ok(self.run(Some(Guess::Supplied)))
     }
 
     /// The result of the last solve.
@@ -365,19 +376,16 @@ impl Solver {
         &self.solution
     }
 
-    /// Solves from the guess in `point` if [`Start::Warm`]. Without a guess, or if
+    /// Solves from the previous solution or a supplied guess. Without a guess, or if
     /// that attempt fails or gets stuck, solves from the standard starting point.
     ///
     /// The second attempt is needed because `s` and `z` of a pair can both be close
     /// to zero near a guess. If the new solution needs one of them, it may be unable
     /// to grow again. The cold start keeps all pairs away from zero for longer.
-    fn run(&mut self, start: Start) -> &Solution {
+    fn run(&mut self, guess: Option<Guess>) -> &Solution {
         self.state = State::new(&self.settings, 0);
-        let warm_status = (start == Start::Warm).then(|| {
-            self.warm_start();
-            self.iterate(Start::Warm)
-        });
-        let status = warm_status.flatten().unwrap_or_else(|| {
+        let warm_status = guess.and_then(|guess| self.warm_attempt(guess));
+        let status = warm_status.unwrap_or_else(|| {
             self.state = State::new(&self.settings, self.state.iterations);
             match self.cold_start() {
                 Ok(()) => self
@@ -434,6 +442,7 @@ impl Solver {
             self.evaluate();
             let last = replace(&mut now, self.state.quality);
             if settings.accepts(&now) {
+                self.previous_steps = step;
                 return Some(Status::Solved);
             }
             let fell = |now: Violation, last: Violation| now.size < PROGRESS * last.size;
