@@ -12,6 +12,7 @@ include = ["/src/**", "/tests/**", "/examples/**", "/README.md", "/LICENSE", "/L
 [dependencies]
 faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg"] }
 thiserror = "2"
+qd = { version = "0.8", default-features = false }
 
 [profile.dev]
 opt-level = 1

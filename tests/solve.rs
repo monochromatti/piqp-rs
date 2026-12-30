@@ -954,3 +954,42 @@ fn a_rejected_prediction_restarts_from_the_saved_solution() {
     assert!(actual.info.iterations > 0);
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn cancellation_cannot_hide_a_nonstationary_guess() {
+    // Aᵀy = 2⁵⁴ + 1 - 2⁵⁴. Ordinary binary64 summation loses the unit.
+    let problem = Problem::new(CscMatrix::from_rows(&[[0.]]), vec![0.])
+        .equalities(CscMatrix::from_rows(&[[1.], [1.], [1.]]), vec![0.; 3]);
+    let settings = Settings {
+        max_iter: 0,
+        ..Settings::default()
+    };
+    let mut solver = Solver::new(&problem, settings).unwrap();
+    let mut guess = solver.solution().clone();
+    let big = 2_f64.powi(54);
+    guess.y.copy_from_slice(&[big, 1., -big]);
+    let result = solver.solve_from(&guess).unwrap();
+    assert_eq!(result.status, Status::MaxIterations);
+    assert_eq!(result.info.dual_residual, 1.);
+}
+
+#[test]
+fn stationarity_uses_both_halves_of_the_hessian_after_an_update() {
+    // Both rows of P x equal big + 1, which rounds to big in binary64.
+    let big = 2_f64.powi(54);
+    let mut problem = Problem::new(CscMatrix::from_rows(&[[1., 1.], [0., 1.]]), vec![0.; 2]);
+    let settings = Settings {
+        max_iter: 0,
+        eps_rel: 0.,
+        check_duality_gap: false,
+        ..Settings::default()
+    };
+    let mut solver = Solver::new(&problem, settings).unwrap();
+    let mut guess = solver.solution().clone();
+    guess.x.copy_from_slice(&[big, 1.]);
+    problem.c.fill(-big);
+    solver.update(&problem).unwrap();
+    let result = solver.solve_from(&guess).unwrap();
+    assert_eq!(result.status, Status::MaxIterations);
+    assert_eq!(result.info.dual_residual, 1.);
+}

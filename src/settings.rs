@@ -154,7 +154,7 @@ impl ValidatedSettings {
     pub fn accurate(&self, error: Violation) -> bool {
         error.size.is_finite() && error.terms.is_finite() && error.size <= self.allowed(error)
     }
-    fn allowed(&self, error: Violation) -> f64 {
+    pub fn allowed(&self, error: Violation) -> f64 {
         self.eps_abs + self.eps_rel * error.terms
     }
     pub fn allowed_gap(&self, quality: &Quality) -> f64 {

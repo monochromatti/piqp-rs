@@ -20,7 +20,9 @@ mod start;
 
 use crate::kkt::{KktSystem, Shift, SolveCheck};
 use crate::ldlt::FactorError;
-use crate::scaled::{Point, ProblemChange, Quality, RowBuffers, ScaledProblem, Violation};
+use crate::scaled::{
+    Point, ProblemChange, Quality, RowBuffers, ScaledProblem, Stationarity, Violation,
+};
 use crate::settings::ValidatedSettings;
 use crate::solution::check_guess;
 use crate::vector::{dot, longest_step};
@@ -117,6 +119,7 @@ pub struct Solver {
     problem: ScaledProblem,
     kkt: KktSystem,
     solution: Solution,
+    stationarity: Stationarity,
 
     /// The iterate `(x, y, z, s)`.
     point: Point,
@@ -270,6 +273,7 @@ impl Solver {
             settings,
             kkt,
             solution: Solution::zeros(scaled.n, scaled.p, scaled.m),
+            stationarity: Stationarity::new(&scaled),
             point: point(),
             center: pd(),
             residual: pd(),
@@ -643,6 +647,14 @@ impl Solver {
         let (point, residual) = (&self.point, &mut self.residual);
         let (forces, rows) = (&mut self.step.x, &mut self.rows);
         self.state.quality = self.problem.evaluate(point, residual, forces, rows);
+        let dual = &mut self.state.quality.dual;
+        self.stationarity.refine(
+            &self.problem,
+            point,
+            self.settings.allowed(*dual),
+            dual,
+            &mut residual.x,
+        );
     }
 
     /// Moves the center of the variables or of the multipliers to the iterate.
