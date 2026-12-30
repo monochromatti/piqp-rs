@@ -956,24 +956,6 @@ fn a_rejected_prediction_restarts_from_the_saved_solution() {
 }
 
 #[test]
-fn cancellation_cannot_hide_a_nonstationary_guess() {
-    // Aᵀy = 2⁵⁴ + 1 - 2⁵⁴. Ordinary binary64 summation loses the unit.
-    let problem = Problem::new(CscMatrix::from_rows(&[[0.]]), vec![0.])
-        .equalities(CscMatrix::from_rows(&[[1.], [1.], [1.]]), vec![0.; 3]);
-    let settings = Settings {
-        max_iter: 0,
-        ..Settings::default()
-    };
-    let mut solver = Solver::new(&problem, settings).unwrap();
-    let mut guess = solver.solution().clone();
-    let big = 2_f64.powi(54);
-    guess.y.copy_from_slice(&[big, 1., -big]);
-    let result = solver.solve_from(&guess).unwrap();
-    assert_eq!(result.status, Status::MaxIterations);
-    assert_eq!(result.info.dual_residual, 1.);
-}
-
-#[test]
 fn stationarity_uses_both_halves_of_the_hessian_after_an_update() {
     // Both rows of P x equal big + 1, which rounds to big in binary64.
     let big = 2_f64.powi(54);
@@ -992,4 +974,39 @@ fn stationarity_uses_both_halves_of_the_hessian_after_an_update() {
     let result = solver.solve_from(&guess).unwrap();
     assert_eq!(result.status, Status::MaxIterations);
     assert_eq!(result.info.dual_residual, 1.);
+}
+
+#[test]
+fn nested_cancellation_does_not_certify_a_bad_guess() {
+    let large = [2_f64.powi(162), 2_f64.powi(108), 2_f64.powi(54)];
+    for levels in 1..=large.len() {
+        let terms = &large[large.len() - levels..];
+        for middle in [1., 0.] {
+            let mut y = terms.to_vec();
+            y.push(1.);
+            y.push(middle - 1.);
+            y.extend(terms.iter().map(|v| -v));
+            let problem = Problem::new(CscMatrix::from_rows(&[[0.]]), vec![0.]).equalities(
+                CscMatrix::from_rows(&vec![[1.]; y.len()]),
+                vec![0.; y.len()],
+            );
+            let settings = Settings {
+                max_iter: 0,
+                ..Settings::default()
+            };
+            let mut solver = Solver::new(&problem, settings).unwrap();
+            let mut guess = solver.solution().clone();
+            guess.y = y;
+            let result = solver.solve_from(&guess).unwrap();
+            assert_eq!(result.info.dual_residual, middle);
+            assert_eq!(
+                result.status,
+                if middle == 0. {
+                    Status::Solved
+                } else {
+                    Status::MaxIterations
+                }
+            );
+        }
+    }
 }

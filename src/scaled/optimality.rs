@@ -1,6 +1,6 @@
 //! The conditions of a solution, and the proofs that there is none.
 
-use super::{LimitTarget, Point, RowBuffers, ScaledProblem};
+use super::{LimitTarget, Point, RowBuffers, ScaledProblem, Stationarity, ValidatedSettings};
 use crate::vector::{dot, largest};
 use std::iter::zip;
 
@@ -48,6 +48,8 @@ impl ScaledProblem {
         r: &mut Point<()>,
         forces: &mut [f64],
         rows: &mut RowBuffers,
+        stationarity: &mut Stationarity,
+        settings: &ValidatedSettings,
     ) -> Quality {
         r.x.fill(0.);
         self.hessian.add_symmetric_mul(1., &v.x, &mut r.x);
@@ -88,13 +90,14 @@ impl ScaledProblem {
         let terms = [curvature, linear, forces[0], forces[1]].map(|v| v / self.gamma);
         let primal_objective = terms[0] / 2. + terms[1];
         let dual_objective = -(terms[0] / 2. + terms[2] + terms[3]);
+        let dual = Violation {
+            size: self.dual_norm(&r.x),
+            terms: largest(&dual_terms),
+        };
         Quality {
             primal_objective,
             dual_objective,
-            dual: Violation {
-                size: self.dual_norm(&r.x),
-                terms: largest(&dual_terms),
-            },
+            dual: stationarity.refine(self, v, settings, dual, &mut r.x),
             primal: Violation {
                 size: self.primal_norm(&r.y, &r.z),
                 terms: largest(&primal_terms),

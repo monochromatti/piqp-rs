@@ -646,14 +646,13 @@ impl Solver {
     fn evaluate(&mut self) {
         let (point, residual) = (&self.point, &mut self.residual);
         let (forces, rows) = (&mut self.step.x, &mut self.rows);
-        self.state.quality = self.problem.evaluate(point, residual, forces, rows);
-        let dual = &mut self.state.quality.dual;
-        self.stationarity.refine(
-            &self.problem,
+        self.state.quality = self.problem.evaluate(
             point,
-            self.settings.allowed(*dual),
-            dual,
-            &mut residual.x,
+            residual,
+            forces,
+            rows,
+            &mut self.stationarity,
+            &self.settings,
         );
     }
 
@@ -684,5 +683,29 @@ impl Solver {
             self.state.dual.weight * x < FAR_FROM_CENTER,
             self.state.primal.weight * y < FAR_FROM_CENTER,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CscMatrix;
+
+    #[test]
+    fn corrected_gradient_drives_the_scaled_newton_equation() {
+        // One equilibration pass makes D = E = 1/2. The middle multiplier
+        // contributes 2 to the original gradient, hence -1 to the scaled RHS.
+        let problem = Problem::new(CscMatrix::from_rows(&[[0.]]), vec![0.])
+            .equalities(CscMatrix::from_rows(&[[4.]; 3]), vec![0.; 3]);
+        let settings = Settings {
+            scaling_iter: 1,
+            ..Settings::default()
+        };
+        let mut solver = Solver::new(&problem, settings).unwrap();
+        let big = 2_f64.powi(54);
+        solver.point.y.copy_from_slice(&[big, 1., -big]);
+        solver.evaluate();
+        assert_eq!(solver.state.quality.dual.size, 2.);
+        assert_eq!(solver.residual.x, [-1.]);
     }
 }

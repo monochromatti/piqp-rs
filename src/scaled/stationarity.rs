@@ -7,10 +7,9 @@
 //! into the scaled Newton equations as well as reporting its norm.
 
 use super::{Point, ScaledProblem, Violation};
+use crate::settings::ValidatedSettings;
 use crate::vector::{larger, largest};
 use crate::{CscMatrix, Solution};
-use qd::Quad;
-use std::iter::zip;
 
 /// First-order roundoff estimate for the two matrix products. A dot product
 /// of length k contributes about k times machine precision times the sum of
@@ -24,19 +23,24 @@ pub(super) struct Roundoff {
 
 const SCALAR_OPS: f64 = 8.;
 
+fn symmetric(p: &CscMatrix, mut visit: impl FnMut(usize, usize, f64)) {
+    for (i, j, value) in p.entries().filter(|(i, j, _)| i <= j) {
+        visit(i, j, value);
+        if i != j {
+            visit(j, i, value);
+        }
+    }
+}
+
 impl Roundoff {
     pub(super) fn new([p, a, g]: &[CscMatrix; 3], sums: &mut [f64], counts: &mut [f64]) -> Self {
         let counts = &mut counts[..sums.len()];
         counts.fill(SCALAR_OPS);
         sums.fill(0.);
-        for (i, j, value) in p.entries().filter(|(i, j, _)| i <= j) {
+        symmetric(p, |i, _, value| {
             sums[i] += value.abs();
             counts[i] += 1.;
-            if i != j {
-                sums[j] += value.abs();
-                counts[j] += 1.;
-            }
-        }
+        });
         let curvature = crate::vector::largest_product(sums, counts);
         let mut forces = 0_f64;
         for j in 0..sums.len() {
@@ -61,69 +65,110 @@ impl Roundoff {
 /// Scratch space separate from the last solution, which a warm start may still need.
 pub(crate) struct Stationarity {
     candidate: Solution,
-    px: Vec<Quad>,
+    px: Vec<Sum>,
+    force: Sum,
 }
 
-/// Keep the rounding error of each product as the low part.
-fn product(x: f64, y: f64) -> Quad {
-    let high = x * y;
-    Quad(high, x.mul_add(y, -high))
+/// Nonoverlapping partial sums, in increasing order of magnitude. Each
+/// addition stores the rounding error for later cancellation (FastTwoSum).
+/// At most one new part per summand, including the low half of a product.
+struct Sum(Vec<f64>);
+
+impl Sum {
+    fn add(&mut self, mut x: f64) {
+        if x == 0. {
+            return;
+        }
+        self.0.retain_mut(|y| {
+            if x.abs() < y.abs() {
+                std::mem::swap(&mut x, y);
+            }
+            let sum = x + *y;
+            *y -= sum - x;
+            x = sum;
+            *y != 0.
+        });
+        if x != 0. {
+            self.0.push(x);
+        }
+    }
+
+    fn product(&mut self, x: f64, y: f64) {
+        let high = x * y;
+        self.add(high);
+        self.add(x.mul_add(y, -high));
+    }
+
+    fn value(&self) -> f64 {
+        self.0.iter().sum()
+    }
 }
 
 impl Stationarity {
     pub fn new(problem: &ScaledProblem) -> Self {
+        let [p, a, g] = &problem.original;
+        let mut counts = vec![0; problem.n];
+        symmetric(p, |i, _, _| counts[i] += 2);
+        // Both finite sides of each inequality can contribute, as can the
+        // two variable bounds and the cost. Reserve once for the largest column.
+        let capacity = counts
+            .iter()
+            .enumerate()
+            .map(|(j, px)| px + 2 * a.column(j).len() + 4 * g.column(j).len() + 3)
+            .max()
+            .unwrap_or(0);
         Self {
             candidate: Solution::zeros(problem.n, problem.p, problem.m),
-            px: vec![Quad::ZERO; problem.n],
+            px: counts
+                .into_iter()
+                .map(|n| Sum(Vec::with_capacity(n)))
+                .collect(),
+            force: Sum(Vec::with_capacity(capacity)),
         }
     }
 
-    pub fn refine(
+    pub(super) fn refine(
         &mut self,
         problem: &ScaledProblem,
         point: &Point,
-        tolerance: f64,
-        dual: &mut Violation,
+        settings: &ValidatedSettings,
+        dual: Violation,
         residual: &mut [f64],
-    ) {
-        if problem.roundoff.estimate(problem, point) < (dual.size - tolerance).abs() {
-            return;
+    ) -> Violation {
+        if problem.roundoff.estimate(problem, point) < (dual.size - settings.allowed(dual)).abs() {
+            return dual;
         }
         let v = &mut self.candidate;
         problem.store(point, v);
         let [p, a, g] = &problem.original;
-        let px = &mut self.px;
-        px.fill(Quad::ZERO);
-        for (i, j, value) in p.entries().filter(|(i, j, _)| i <= j) {
-            px[i] = px[i].add_accurate(product(value, v.x[j]));
-            if i != j {
-                px[j] = px[j].add_accurate(product(value, v.x[i]));
-            }
+        for sum in &mut self.px {
+            sum.0.clear();
         }
+        symmetric(p, |i, j, value| self.px[i].product(value, v.x[j]));
         let mut terms = largest(&problem.original_c);
+        let mut size = 0.;
         for (j, r) in residual.iter_mut().enumerate() {
-            let mut force =
-                Quad::from_f64(v.x_upper_z[j]).sub_accurate(Quad::from_f64(v.x_lower_z[j]));
+            let force = &mut self.force;
+            force.0.clear();
+            force.add(v.x_upper_z[j]);
+            force.add(-v.x_lower_z[j]);
             for (i, value) in a.column(j) {
-                force = force.add_accurate(product(value, v.y[i]));
+                force.product(value, v.y[i]);
             }
             for (i, value) in g.column(j) {
-                force = force
-                    .add_accurate(product(value, v.z_upper[i]))
-                    .sub_accurate(product(value, v.z_lower[i]));
+                force.product(value, v.z_upper[i]);
+                force.product(-value, v.z_lower[i]);
             }
-            terms = larger(terms, larger(px[j].0.abs(), force.0.abs()));
-            *r = -px[j]
-                .add_accurate(force)
-                .add_accurate(Quad::from_f64(problem.original_c[j]))
-                .0;
+            let px = &self.px[j];
+            terms = larger(terms, larger(px.value().abs(), force.value().abs()));
+            for &part in &px.0 {
+                force.add(part);
+            }
+            force.add(problem.original_c[j]);
+            let value = force.value();
+            size = larger(size, value.abs());
+            *r = -value * (problem.d[j] * problem.gamma);
         }
-        *dual = Violation {
-            size: largest(residual),
-            terms,
-        };
-        for (r, d) in zip(residual, &problem.d) {
-            *r *= d * problem.gamma;
-        }
+        Violation { size, terms }
     }
 }

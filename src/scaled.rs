@@ -230,7 +230,7 @@ impl ScaledProblem {
             size_c: 0.,
             size_bh: 0.,
             original: [&problem.p, &problem.a, &problem.g].map(CscMatrix::clone),
-            original_c: problem.c.clone(),
+            original_c: vec![0.; n],
             roundoff: Roundoff::default(),
             equilibrated: None,
             position: [a_position, g_position],
