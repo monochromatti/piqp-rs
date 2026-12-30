@@ -31,6 +31,17 @@ const WARM_PRODUCT: f64 = 0.1;
 /// Smallest slack in the estimate of the multipliers.
 const SMALLEST_SLACK: f64 = 1e-4;
 
+/// Assuming the observed contraction persists, will the error reach one
+/// tolerance unit within the remaining work? Compare in log space to avoid
+/// forming the potentially tiny power (now / before)^remaining.
+fn worth_continuing(before: f64, now: f64, remaining: usize) -> bool {
+    remaining > 0
+        && before.is_finite()
+        && now > 0.
+        && now < before
+        && now.ln() <= remaining as f64 * (before / now).ln()
+}
+
 impl Solver {
     /// Chooses the starting point without a guess. One linear solve with
     /// `s = z = 1` minimizes the objective plus penalties on the constraints and
@@ -73,7 +84,7 @@ impl Solver {
         self.map_pairs((WARM_PRODUCT * error).max(SMALLEST_PRODUCT));
     }
 
-    /// Predicts a point for new vectors by a few chord iterations. The last
+    /// Predicts a point for new vectors by projected chord iterations. The last
     /// factors usually belong to the penultimate iterate. Solve for the defect
     /// in the new equations with zero change in the complementarity products,
     /// then project the pairs back into the interior. Only keep a point that
@@ -83,12 +94,19 @@ impl Solver {
             return false;
         }
         self.evaluate();
-        let norm = |r: &Point<()>| largest(&[largest(&r.x), largest(&r.y), largest(&r.z)]);
-        let mut before = norm(&self.residual);
+        let mut before = self.settings.error_ratio(&self.state.quality);
         if self.settings.accepts(&self.state.quality) {
             return true;
         }
-        for _ in 0..6 {
+        if !before.is_finite() {
+            return false;
+        }
+        // One pass measures contraction. Price the alternative using the
+        // previous successful solve. Charge each further pass to this budget
+        // so an optimistic forecast cannot extend it indefinitely.
+        let steps = self.previous_steps.min(self.settings.max_iter);
+        let budget = self.kkt.prediction_budget(!self.point.s.is_empty(), steps);
+        for remaining in (0..=budget).rev() {
             if self.settings.deadline().passed() {
                 return false;
             }
@@ -120,7 +138,7 @@ impl Solver {
             // A full warm-start product would disturb an already accurate point.
             self.map_pairs(f64::EPSILON * f64::EPSILON);
             self.evaluate();
-            let now = norm(&self.residual);
+            let now = self.settings.error_ratio(&self.state.quality);
             let q = &self.state.quality;
             if !now.is_finite() || !q.gap.size.is_finite() || !q.mu.is_finite() {
                 return false;
@@ -129,8 +147,7 @@ impl Solver {
                 let Point { x, y, z, s } = &self.point;
                 return x.iter().chain(y).chain(z).chain(s).all(|v| v.is_finite());
             }
-            // Stop spending triangular solves when the defect contracts slowly.
-            if now >= 0.25 * before {
+            if !worth_continuing(before, now, remaining) {
                 return false;
             }
             before = now;
@@ -204,5 +221,24 @@ fn pair(difference: f64, product: f64) -> (f64, f64) {
         (root, other)
     } else {
         (other, root)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forecast_must_fit_the_remaining_work() {
+        // A quarter of the previous error gives 16 -> 4 -> 1.
+        assert!(worth_continuing(64., 16., 2));
+        assert!(!worth_continuing(64., 16., 1));
+        // Slow progress can still be worthwhile near the target.
+        assert!(worth_continuing(1.5, 1.2, 1));
+        assert!(!worth_continuing(1.5, 1.2, 0));
+        assert!(!worth_continuing(2., 2., 100));
+        assert!(!worth_continuing(2., 3., 100));
+        assert!(!worth_continuing(f64::INFINITY, 2., 10));
+        assert!(!worth_continuing(4., f64::NAN, 10));
     }
 }

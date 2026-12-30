@@ -126,6 +126,9 @@ pub struct Solver {
     /// Values for each row of `G` and each variable. Work space.
     rows: RowBuffers,
     state: State,
+    /// Length of the last successful Newton iteration sequence. A prediction
+    /// that solves the problem preserves this estimate of the work it saved.
+    previous_steps: usize,
 }
 
 /// The numbers that change during a solve.
@@ -273,6 +276,7 @@ impl Solver {
                 values: vec![0.; rows],
             },
             state: State::new(&settings, 0),
+            previous_steps: 1,
             problem: scaled,
         })
     }
@@ -284,6 +288,7 @@ impl Solver {
     pub fn update(&mut self, problem: &Problem) -> Result<(), Error> {
         if !self.problem.update(problem, &self.settings)? {
             self.kkt.update(&self.problem);
+            self.previous_steps = 1;
         }
         self.point.resize(&self.problem);
         self.center.resize(&self.problem);
@@ -443,6 +448,7 @@ impl Solver {
             self.evaluate();
             let last = replace(&mut now, self.state.quality);
             if settings.accepts(&now) {
+                self.previous_steps = step;
                 return Some(Status::Solved);
             }
             let fell = |now: Violation, last: Violation| now.size < PROGRESS * last.size;
