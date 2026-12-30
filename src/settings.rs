@@ -140,12 +140,19 @@ impl ValidatedSettings {
 
     /// Whether a point is close enough to a solution.
     pub fn accepts(&self, quality: &Quality) -> bool {
-        self.accurate(quality.primal)
+        // Scaling finite inputs can overflow. In particular, infinity <= infinity
+        // must never count as satisfying a relative tolerance.
+        quality.mu.is_finite()
+            && quality.primal_objective.is_finite()
+            && quality.dual_objective.is_finite()
+            && quality.gap.size.is_finite()
+            && quality.gap.terms.is_finite()
+            && self.accurate(quality.primal)
             && self.accurate(quality.dual)
             && (!self.check_duality_gap || quality.gap.size <= self.allowed_gap(quality))
     }
     pub fn accurate(&self, error: Violation) -> bool {
-        error.size <= self.allowed(error)
+        error.size.is_finite() && error.terms.is_finite() && error.size <= self.allowed(error)
     }
     fn allowed(&self, error: Violation) -> f64 {
         self.eps_abs + self.eps_rel * error.terms

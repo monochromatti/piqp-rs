@@ -889,3 +889,42 @@ fn changed_matrices_and_scaling_use_the_supplied_solution_in_new_units() {
         assert_eq!(actual, expected);
     }
 }
+
+#[test]
+fn overflow_in_scaled_rhs_cannot_prove_optimality() {
+    let mut problem = Problem::new(CscMatrix::from_rows(&[[1.]]), vec![1.])
+        .equalities(CscMatrix::from_rows(&[[0.01]]), vec![0.01])
+        .bounds(vec![-INF], vec![2.]);
+    let mut solver = Solver::new(
+        &problem,
+        Settings {
+            warm_start: true,
+            ..Settings::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(solver.solve().status, Status::Solved);
+    problem.b[0] = 1e308;
+    solver.update(&problem).unwrap();
+    assert_ne!(solver.solve().status, Status::Solved);
+}
+
+#[test]
+fn enabling_refinement_discards_unshifted_factors() {
+    let mut problem = Problem::new(CscMatrix::from_rows(&[[2.]]), vec![-1.]);
+    let mut settings = Settings {
+        warm_start: true,
+        ..Settings::default()
+    };
+    let mut solver = Solver::new(&problem, settings).unwrap();
+    let guess = solver.solve().clone();
+    assert_eq!(guess.status, Status::Solved);
+    settings.always_refine = true;
+    solver.set_settings(settings).unwrap();
+    problem.c[0] = -1.01;
+    solver.update(&problem).unwrap();
+    let mut reference = Solver::new(&problem, settings).unwrap();
+    let expected = reference.solve_from(&guess).unwrap();
+    assert_eq!(expected.status, Status::Solved);
+    assert_eq!(solver.solve(), expected);
+}

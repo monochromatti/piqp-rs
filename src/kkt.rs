@@ -395,13 +395,13 @@ impl KktSystem {
             .prediction_budget(has_limits, self.shift != 0., steps)
     }
 
-    pub fn has_factors(&self) -> bool {
-        self.valid
+    pub fn can_reuse(&self, required: Shift) -> bool {
+        self.valid && (required == Shift::None || self.shift != 0.)
     }
 
     /// Reuses the last linearization only while its matrix and limit layout survive.
-    pub fn previous(&mut self) -> Option<Factored<'_>> {
-        if self.valid {
+    pub fn previous(&mut self, required: Shift) -> Option<Factored<'_>> {
+        if self.can_reuse(required) {
             Some(Factored(self))
         } else {
             None

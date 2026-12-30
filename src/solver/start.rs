@@ -90,7 +90,7 @@ impl Solver {
     /// then project the pairs back into the interior. Only keep a point that
     /// passes the same optimality tests as any other iterate.
     pub(super) fn predict_warm(&mut self) -> bool {
-        if !self.kkt.has_factors() || self.settings.deadline().passed() {
+        if !self.kkt.can_reuse(self.state.shift()) || self.settings.deadline().passed() {
             return false;
         }
         self.evaluate();
@@ -110,7 +110,7 @@ impl Solver {
             if self.settings.deadline().passed() {
                 return false;
             }
-            let Some(mut factors) = self.kkt.previous() else {
+            let Some(mut factors) = self.kkt.previous(self.state.shift()) else {
                 return false;
             };
             self.rhs.x.copy_from_slice(&self.residual.x);
