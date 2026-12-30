@@ -153,6 +153,8 @@ pub(crate) struct KktSystem {
     shift: f64,
     /// Whether the error of the last checked solution is small.
     accurate: bool,
+    /// A successful factorization with the current matrices and limit identities.
+    valid: bool,
 
     /// `w` for each limit, and `d` and `t` for each row.
     limit_weight: Vec<f64>,
@@ -235,6 +237,7 @@ impl KktSystem {
             },
             curvature: vec![0.; n],
             shift: 0.,
+            valid: false,
             accurate: true,
             limit_weight: Vec::with_capacity(limits),
             row_weight: vec![0.; m + n],
@@ -260,6 +263,7 @@ impl KktSystem {
     /// Follows a change in the values of the problem. Its patterns must be those of the
     /// first one.
     pub fn update(&mut self, problem: &ScaledProblem) {
+        self.valid = false;
         for (block, rows) in [
             (&mut self.blocks.equalities, &problem.at),
             (&mut self.blocks.inequalities, &problem.gt),
@@ -284,6 +288,7 @@ impl KktSystem {
         shift: Shift,
         deadline: Deadline,
     ) -> Result<Factored<'_>, FactorError> {
+        self.valid = false;
         self.s.clone_from(&point.s);
         self.z_inverse.clear();
         self.z_inverse.extend(point.z.iter().map(|z| 1. / z));
@@ -348,7 +353,21 @@ impl KktSystem {
             }
         }
         self.factors.factorize(self.shift, deadline)?;
+        self.valid = true;
         Ok(Factored(self))
+    }
+
+    pub fn has_factors(&self) -> bool {
+        self.valid
+    }
+
+    /// Reuses the last linearization only while its matrix and limit layout survive.
+    pub fn previous(&mut self) -> Option<Factored<'_>> {
+        if self.valid {
+            Some(Factored(self))
+        } else {
+            None
+        }
     }
 
     /// Whether the last checked solution solves its system with a small error. A

@@ -226,8 +226,13 @@ impl ScaledProblem {
         Ok(scaled)
     }
 
-    /// Takes new values for the same patterns, and scales them afresh.
-    pub fn update(&mut self, problem: &Problem, settings: &ValidatedSettings) -> Result<(), Error> {
+    /// Returns whether the scaled matrices and finite limit identities stayed the same.
+    /// In that case the previous factors can predict a new starting point.
+    pub fn update(
+        &mut self,
+        problem: &Problem,
+        settings: &ValidatedSettings,
+    ) -> Result<bool, Error> {
         problem.validate()?;
         let next = [("P", &problem.p), ("A", &problem.a), ("G", &problem.g)];
         for (original, (name, matrix)) in zip(&self.original, next) {
@@ -236,14 +241,16 @@ impl ScaledProblem {
             }
         }
         let same = zip(&self.original, next).all(|(old, (_, new))| old.values() == new.values());
-        if !same || self.equilibrated != Some(settings.scaling_iter) || settings.scale_cost {
+        let reuse =
+            same && self.equilibrated == Some(settings.scaling_iter) && !settings.scale_cost;
+        if !reuse {
             for (original, (_, matrix)) in zip(&mut self.original, next) {
                 original.values_mut().copy_from_slice(matrix.values());
             }
             self.set_matrices(settings, &problem.c);
         }
-        self.set_vectors(problem);
-        Ok(())
+        let same_limits = self.set_vectors(problem);
+        Ok(reuse && same_limits)
     }
 
     /// Scales the original matrices.
@@ -279,13 +286,14 @@ impl ScaledProblem {
         }
     }
 
-    fn set_vectors(&mut self, problem: &Problem) {
+    /// Returns whether every finite limit kept its row and sign.
+    fn set_vectors(&mut self, problem: &Problem) -> bool {
         for (c, (next, d)) in zip(&mut self.c, zip(&problem.c, &self.d)) {
             *c = next * d * self.gamma;
         }
         self.b.copy_from_slice(&problem.b);
         multiply(&mut self.b, &self.e);
-        self.limits.clear();
+        let mut unchanged = true;
         self.h.clear();
         self.limit_f.clear();
         self.limit_f_inverse.clear();
@@ -299,10 +307,17 @@ impl ScaledProblem {
                     if row < self.m {
                         inequality_limits += 1;
                     }
-                    self.limits.push(Limit {
+                    let limit = Limit {
                         row: row as u32,
                         sign,
-                    });
+                    };
+                    if let Some(old) = self.limits.get_mut(self.h.len()) {
+                        unchanged &= old.row() == row && old.is_upper() == limit.is_upper();
+                        *old = limit;
+                    } else {
+                        unchanged = false;
+                        self.limits.push(limit);
+                    }
                     self.h.push(f64::from(sign.0) * value * f);
                     self.limit_f.push(*f);
                     self.limit_f_inverse.push(inverse);
@@ -312,6 +327,9 @@ impl ScaledProblem {
         self.inequality_limits = inequality_limits;
         self.size_c = self.dual_norm(&self.c);
         self.size_bh = self.primal_norm(&self.b, &self.h);
+        unchanged &= self.limits.len() == self.h.len();
+        self.limits.truncate(self.h.len());
+        unchanged
     }
 
     /// Finds the factors for the matrices, which still are those of the caller.

@@ -73,6 +73,71 @@ impl Solver {
         self.map_pairs((WARM_PRODUCT * error).max(SMALLEST_PRODUCT));
     }
 
+    /// Predicts a point for new vectors by a few chord iterations. The last
+    /// factors usually belong to the penultimate iterate. Solve for the defect
+    /// in the new equations with zero change in the complementarity products,
+    /// then project the pairs back into the interior. Only keep a point that
+    /// passes the same optimality tests as any other iterate.
+    pub(super) fn predict_warm(&mut self) -> bool {
+        if !self.kkt.has_factors() || self.settings.deadline().passed() {
+            return false;
+        }
+        self.evaluate();
+        let norm = |r: &Point<()>| largest(&[largest(&r.x), largest(&r.y), largest(&r.z)]);
+        let mut before = norm(&self.residual);
+        if self.settings.accepts(&self.state.quality) {
+            return true;
+        }
+        for _ in 0..6 {
+            if self.settings.deadline().passed() {
+                return false;
+            }
+            let Some(mut factors) = self.kkt.previous() else {
+                return false;
+            };
+            self.rhs.x.copy_from_slice(&self.residual.x);
+            self.rhs.y.copy_from_slice(&self.residual.y);
+            self.rhs.z.copy_from_slice(&self.residual.z);
+            self.rhs.s.fill(0.);
+            if !factors.solve(
+                &self.problem,
+                &self.rhs,
+                SolveCheck::Unchecked,
+                &mut self.step,
+            ) {
+                return false;
+            }
+            let (v, d) = (&mut self.point, &self.step);
+            for (value, delta) in [
+                (&mut v.x, &d.x),
+                (&mut v.y, &d.y),
+                (&mut v.z, &d.z),
+                (&mut v.s, &d.s),
+            ] {
+                crate::vector::add_scaled(value, 1., delta);
+            }
+            // Near a tie the map moves each component by at most sqrt(product).
+            // A full warm-start product would disturb an already accurate point.
+            self.map_pairs(f64::EPSILON * f64::EPSILON);
+            self.evaluate();
+            let now = norm(&self.residual);
+            let q = &self.state.quality;
+            if !now.is_finite() || !q.gap.size.is_finite() || !q.mu.is_finite() {
+                return false;
+            }
+            if self.settings.accepts(q) {
+                let Point { x, y, z, s } = &self.point;
+                return x.iter().chain(y).chain(z).chain(s).all(|v| v.is_finite());
+            }
+            // Stop spending triangular solves when the defect contracts slowly.
+            if now >= 0.25 * before {
+                return false;
+            }
+            before = now;
+        }
+        false
+    }
+
     /// Estimates `y` and `z` for a guess of `x` alone. They are the forces that hold
     /// `x` in place against the slope of the objective. One linear solve finds
     /// them, for constraints that yield in proportion to their slack: those near

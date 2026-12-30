@@ -803,3 +803,89 @@ fn a_problem_without_limits_starts_from_a_guess() {
         assert!(solver.solution().info.iterations <= 1);
     }
 }
+
+#[test]
+fn predicted_updates_follow_limit_identity() {
+    let mut problem =
+        Problem::new(CscMatrix::from_rows(&[[1.]]), vec![-2.]).bounds(vec![-INF], vec![1.]);
+    for kkt_form in FORMS {
+        problem.x_lower[0] = -INF;
+        problem.x_upper[0] = 1.;
+        problem.c[0] = -2.;
+        let mut solver = Solver::new(
+            &problem,
+            Settings {
+                warm_start: true,
+                kkt_form,
+                ..Settings::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(solver.solve().status, Status::Solved);
+        for (c, lower, upper, expected) in [
+            (-2.01, -INF, 1., 1.),
+            (2., -1., INF, -1.),
+            (-2., -1., INF, 2.),
+            (2., -INF, INF, -2.),
+            (-2., -1., 1., 1.),
+        ] {
+            problem.c[0] = c;
+            problem.x_lower[0] = lower;
+            problem.x_upper[0] = upper;
+            solver.update(&problem).unwrap();
+            let solution = solver.solve();
+            assert_eq!(solution.status, Status::Solved);
+            assert!((solution.x[0] - expected).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn repeated_cost_changes_can_finish_without_newton_steps() {
+    for kkt_form in FORMS {
+        let mut problem = Problem::new(CscMatrix::from_rows(&[[2., 0.], [0., 2.]]), vec![-4., -1.])
+            .bounds(vec![-1., -1.], vec![1., 1.]);
+        let settings = Settings {
+            warm_start: true,
+            kkt_form,
+            ..Settings::default()
+        };
+        let mut solver = Solver::new(&problem, settings).unwrap();
+        check_optimal(&problem, solver.solve(), 1e-7);
+        for i in 1..=20 {
+            problem.c[0] = -4.0 + (i as f64) * 0.001;
+            problem.c[1] = -1.0 + (i as f64) * 0.002;
+            solver.update(&problem).unwrap();
+            let result = solver.solve();
+            check_optimal(&problem, result, 1e-7);
+            assert_eq!(result.info.iterations, 0);
+        }
+    }
+}
+
+#[test]
+fn changed_matrices_and_scaling_use_the_supplied_solution_in_new_units() {
+    let mut problem = mixed(3, 12);
+    let mut settings = Settings {
+        warm_start: true,
+        ..Settings::default()
+    };
+    let mut solver = Solver::new(&problem, settings).unwrap();
+    check_optimal(&problem, solver.solve(), 1e-6);
+    for i in 0..3 {
+        let guess = solver.solution().clone();
+        match i {
+            0 => problem.p.values_mut().iter_mut().for_each(|x| *x *= 1.2),
+            1 => settings.scaling_iter = 0,
+            _ => settings.scale_cost = true,
+        }
+        problem.c[0] += 0.03;
+        solver.set_settings(settings).unwrap();
+        solver.update(&problem).unwrap();
+        let mut reference = Solver::new(&problem, settings).unwrap();
+        let expected = reference.solve_from(&guess).unwrap();
+        let actual = solver.solve();
+        check_optimal(&problem, actual, 1e-6);
+        assert_eq!(actual, expected);
+    }
+}
