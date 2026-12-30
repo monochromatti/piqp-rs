@@ -75,7 +75,9 @@ impl Roundoff {
 /// Scratch space separate from the last solution, which a warm start may still need.
 pub(crate) struct Stationarity {
     candidate: Solution,
-    px: Vec<Sum>,
+    // Strict upper entries (column, position in P), grouped by row.
+    mirrored: Vec<(usize, usize)>,
+    px: Sum,
     force: Sum,
 }
 
@@ -127,12 +129,16 @@ impl Stationarity {
             .map(|(j, px)| px + 2 * a.column(j).len() + 4 * g.column(j).len() + 3)
             .max()
             .unwrap_or(0);
+        let mut mirrored: Vec<_> = p
+            .entries()
+            .enumerate()
+            .filter_map(|(k, (i, j, _))| (i < j).then_some((j, k)))
+            .collect();
+        mirrored.sort_unstable_by_key(|&(j, k)| (p.row_idx()[k], j));
         Self {
             candidate: Solution::zeros(problem.n, problem.p, problem.m),
-            px: counts
-                .into_iter()
-                .map(|n| Sum(Vec::with_capacity(n)))
-                .collect(),
+            mirrored,
+            px: Sum(Vec::with_capacity(counts.into_iter().max().unwrap_or(0))),
             force: Sum(Vec::with_capacity(capacity)),
         }
     }
@@ -151,10 +157,7 @@ impl Stationarity {
         let v = &mut self.candidate;
         problem.store(point, v);
         let [p, a, g] = &problem.original;
-        for sum in &mut self.px {
-            sum.0.clear();
-        }
-        symmetric(p, |i, j, value| self.px[i].product(value, v.x[j]));
+        let mut mirrored = self.mirrored.iter().copied().peekable();
         let mut terms = largest(&problem.original_c);
         let mut size = 0.;
         for (j, r) in residual.iter_mut().enumerate() {
@@ -169,7 +172,14 @@ impl Stationarity {
                 force.product(value, v.z_upper[i]);
                 force.product(-value, v.z_lower[i]);
             }
-            let px = &self.px[j];
+            let px = &mut self.px;
+            px.0.clear();
+            for (i, value) in p.column(j).take_while(|&(i, _)| i <= j) {
+                px.product(value, v.x[i]);
+            }
+            while let Some((i, k)) = mirrored.next_if(|&(_, k)| p.row_idx()[k] == j) {
+                px.product(p.values()[k], v.x[i]);
+            }
             terms = larger(terms, larger(px.value().abs(), force.value().abs()));
             for &part in &px.0 {
                 force.add(part);
@@ -179,6 +189,7 @@ impl Stationarity {
             size = larger(size, value.abs());
             *r = -value * (problem.d[j] * problem.gamma);
         }
+        debug_assert!(mirrored.next().is_none());
         Violation { size, terms }
     }
 }

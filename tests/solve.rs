@@ -957,9 +957,13 @@ fn a_rejected_prediction_restarts_from_the_saved_solution() {
 
 #[test]
 fn stationarity_uses_both_halves_of_the_hessian_after_an_update() {
-    // Both rows of P x equal big + 1, which rounds to big in binary64.
+    // Only the mirrored entry leaves a residual. The first row of P x
+    // rounds from big + 1 to big, while big + 4 is exactly representable.
     let big = 2_f64.powi(54);
-    let mut problem = Problem::new(CscMatrix::from_rows(&[[1., 1.], [0., 1.]]), vec![0.; 2]);
+    let mut p = CscMatrix::from_rows(&[[1., 1.], [7., 4.]]);
+    let upper_01 = 2; // The (0, 1) entry in column-major order.
+    p.values_mut()[upper_01] = 0.;
+    let mut problem = Problem::new(p, vec![0.; 2]);
     let settings = Settings {
         max_iter: 0,
         eps_rel: 0.,
@@ -969,7 +973,8 @@ fn stationarity_uses_both_halves_of_the_hessian_after_an_update() {
     let mut solver = Solver::new(&problem, settings).unwrap();
     let mut guess = solver.solution().clone();
     guess.x.copy_from_slice(&[big, 1.]);
-    problem.c.fill(-big);
+    problem.p.values_mut()[upper_01] = 1.;
+    problem.c.copy_from_slice(&[-big, -big - 4.]);
     solver.update(&problem).unwrap();
     let result = solver.solve_from(&guess).unwrap();
     assert_eq!(result.status, Status::MaxIterations);
