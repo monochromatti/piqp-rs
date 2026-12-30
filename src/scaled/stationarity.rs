@@ -33,31 +33,41 @@ fn symmetric(p: &CscMatrix, mut visit: impl FnMut(usize, usize, f64)) {
 }
 
 impl Roundoff {
-    pub(super) fn new([p, a, g]: &[CscMatrix; 3], sums: &mut [f64], counts: &mut [f64]) -> Self {
+    // Absorb the unscaling factors into the matrix norms once. This keeps
+    // each coefficient paired with its own scale and leaves only infinity
+    // norms of the scaled iterates to compute at each Newton step.
+    pub(super) fn new(problem: &mut ScaledProblem) -> Self {
+        let [p, a, g] = &problem.original;
+        let [sums, _, counts] = &mut problem.norms;
+        let (f_rows, f_variables) = problem.f.split_at(problem.m);
         let counts = &mut counts[..sums.len()];
         counts.fill(SCALAR_OPS);
         sums.fill(0.);
-        symmetric(p, |i, _, value| {
-            sums[i] += value.abs();
+        symmetric(p, |i, j, value| {
+            sums[i] += value.abs() * problem.d[j];
             counts[i] += 1.;
         });
         let curvature = crate::vector::largest_product(sums, counts);
         let mut forces = 0_f64;
-        for j in 0..sums.len() {
+        for (j, &bound) in f_variables.iter().enumerate() {
             let count = a.column(j).len() + g.column(j).len();
-            let norm: f64 = a.column(j).chain(g.column(j)).map(|(_, v)| v.abs()).sum();
+            let norm: f64 = a
+                .column(j)
+                .map(|(i, v)| v.abs() * problem.e[i])
+                .sum::<f64>()
+                + g.column(j).map(|(i, v)| v.abs() * f_rows[i]).sum::<f64>();
             // Variable bounds contribute an identity row.
-            forces = forces.max((count as f64 + SCALAR_OPS) * (norm + 1.));
+            forces = forces.max((count as f64 + SCALAR_OPS) * (norm + bound));
         }
         Self {
             curvature: curvature * f64::EPSILON,
-            forces: forces * f64::EPSILON,
+            forces: forces * f64::EPSILON / problem.gamma,
         }
     }
 
     fn estimate(&self, problem: &ScaledProblem, v: &Point) -> f64 {
-        self.curvature * problem.x_norm(&v.x)
-            + self.forces * problem.multiplier_norm(&v.y, &v.z)
+        self.curvature * largest(&v.x)
+            + self.forces * larger(largest(&v.y), largest(&v.z))
             + SCALAR_OPS * f64::EPSILON * problem.size_c
     }
 }

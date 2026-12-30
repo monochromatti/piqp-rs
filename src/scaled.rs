@@ -286,9 +286,8 @@ impl ScaledProblem {
                 rows.values_mut()[k] = v;
             }
         }
-        let [sums, _, counts] = &mut self.norms;
-        self.roundoff = Roundoff::new(&self.original, sums, counts);
         self.equilibrate(settings, c);
+        self.roundoff = Roundoff::new(self);
         self.equilibrated = (!settings.scale_cost).then_some(settings.scaling_iter);
 
         self.hessian.scale(self.gamma, &self.d);
