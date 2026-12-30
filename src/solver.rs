@@ -20,7 +20,7 @@ mod start;
 
 use crate::kkt::{KktSystem, Shift, SolveCheck};
 use crate::ldlt::FactorError;
-use crate::scaled::{Point, Quality, RowBuffers, ScaledProblem, Violation};
+use crate::scaled::{Point, ProblemChange, Quality, RowBuffers, ScaledProblem, Violation};
 use crate::settings::ValidatedSettings;
 use crate::solution::check_guess;
 use crate::vector::{dot, longest_step};
@@ -42,7 +42,11 @@ impl From<FactorError> for Status {
 enum Start {
     Cold,
     Warm,
-    Previous,
+}
+
+enum Guess {
+    Supplied,
+    PreviousSolution,
 }
 
 /// A boolean paired between the two proximal terms: `dual` for the variables (`ρ`,
@@ -286,10 +290,12 @@ impl Solver {
     /// infinite and the other way around. After an error, the previous problem
     /// remains.
     pub fn update(&mut self, problem: &Problem) -> Result<(), Error> {
-        if !self.problem.update(problem, &self.settings)? {
-            self.kkt.update(&self.problem);
-            self.previous_steps = 1;
+        match self.problem.update(problem, &self.settings)? {
+            ProblemChange::VectorsOnly => return Ok(()),
+            ProblemChange::LimitLayout => self.kkt.invalidate_factors(),
+            ProblemChange::Matrices => self.kkt.update_matrices(&self.problem),
         }
+        self.previous_steps = 1;
         self.point.resize(&self.problem);
         self.center.resize(&self.problem);
         self.residual.resize(&self.problem);
@@ -317,15 +323,13 @@ impl Solver {
 
     /// Solves the current problem from the standard starting point. With
     /// [`Settings::warm_start`], starts from the last solution instead, if there is
-    /// one. With unchanged scaled matrices and finite limits, the last factors
-    /// can predict a starting point that already meets the tolerances.
+    /// one. If the scaled matrices and which bounds are finite stay the same,
+    /// the previous factors can predict a solution even when bound values change.
+    /// Prediction passes use linear solves but do not count as Newton steps in
+    /// [`Info::iterations`] or [`Settings::max_iter`].
     pub fn solve(&mut self) -> &Solution {
-        let start = if self.settings.warm_start && self.solution.status == Status::Solved {
-            Start::Previous
-        } else {
-            Start::Cold
-        };
-        self.run(start)
+        let previous = self.settings.warm_start && self.solution.status == Status::Solved;
+        self.run(previous.then_some(Guess::PreviousSolution))
     }
 
     /// Solves the current problem from the solution of a similar one. A close guess
@@ -340,7 +344,7 @@ impl Solver {
         let ScaledProblem { n, p, m, .. } = self.problem;
         guess.check_guess(n, p, m)?;
         self.problem.load(guess, &mut self.point);
-        Ok(self.run(Start::Warm))
+        Ok(self.run(Some(Guess::Supplied)))
     }
 
     /// Like [`solve_from`](Self::solve_from), but from the variables alone. The
@@ -364,7 +368,7 @@ impl Solver {
         self.problem.load_x(x, &mut self.point);
         self.state = State::new(&self.settings, 0);
         self.estimate_multipliers();
-        Ok(self.run(Start::Warm))
+        Ok(self.run(Some(Guess::Supplied)))
     }
 
     /// The result of the last solve.
@@ -378,26 +382,15 @@ impl Solver {
     /// The second attempt is needed because `s` and `z` of a pair can both be close
     /// to zero near a guess. If the new solution needs one of them, it may be unable
     /// to grow again. The cold start keeps all pairs away from zero for longer.
-    fn run(&mut self, start: Start) -> &Solution {
+    fn run(&mut self, guess: Option<Guess>) -> &Solution {
         self.state = State::new(&self.settings, 0);
-        let warm_status = (start != Start::Cold).then(|| {
-            if start != Start::Previous || !self.predict_warm() {
-                if start == Start::Previous {
-                    self.problem.load(&self.solution, &mut self.point);
-                }
-                self.warm_start();
-                self.evaluate();
-            }
-            self.iterate(Start::Warm)
-        });
-        let status = warm_status.flatten().unwrap_or_else(|| {
+        let warm_status = guess.and_then(|guess| self.warm_attempt(guess));
+        let status = warm_status.unwrap_or_else(|| {
             self.state = State::new(&self.settings, self.state.iterations);
             match self.cold_start() {
-                Ok(()) => {
-                    self.evaluate();
-                    self.iterate(Start::Cold)
-                        .unwrap_or(Status::NumericalFailure)
-                }
+                Ok(()) => self
+                    .iterate(Start::Cold)
+                    .unwrap_or(Status::NumericalFailure),
                 Err(error) => {
                     self.evaluate();
                     error.into()
@@ -410,11 +403,12 @@ impl Solver {
         &self.solution
     }
 
-    /// Algorithm 1 of the paper, from an evaluated starting point. Returns `None`
+    /// Algorithm 1 of the paper, from the starting point in `point`. Returns `None`
     /// when a warm start fails numerically or gets stuck and should retry cold.
     fn iterate(&mut self, start: Start) -> Option<Status> {
         let settings = self.settings;
         self.recenter(DualPrimal::both(true));
+        self.evaluate();
         let mut now = self.state.quality;
         if settings.accepts(&now) {
             return Some(Status::Solved);

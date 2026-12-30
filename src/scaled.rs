@@ -31,7 +31,7 @@ pub(crate) use optimality::{Quality, Violation};
 use std::iter::zip;
 
 /// Whether a finite limit is a lower (`-1`) or upper (`+1`) bound.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(transparent)]
 struct Sign(f32);
 
@@ -48,7 +48,7 @@ pub(crate) enum LimitTarget {
 }
 
 /// One finite limit of a row.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Limit {
     // Every step reads all limits several times, so they are small.
     row: u32,
@@ -135,6 +135,14 @@ impl<S> Point<S> {
 pub(crate) struct RowBuffers {
     pub net: Vec<f64>,
     pub values: Vec<f64>,
+}
+
+/// What changed in the scaled data that the KKT system caches.
+#[must_use]
+pub(crate) enum ProblemChange {
+    VectorsOnly,
+    LimitLayout,
+    Matrices,
 }
 
 #[derive(Clone, Debug)]
@@ -226,13 +234,12 @@ impl ScaledProblem {
         Ok(scaled)
     }
 
-    /// Returns whether the scaled matrices and finite limit identities stayed the same.
-    /// In that case the previous factors can predict a new starting point.
+    /// Applies new data with the original sparsity patterns.
     pub fn update(
         &mut self,
         problem: &Problem,
         settings: &ValidatedSettings,
-    ) -> Result<bool, Error> {
+    ) -> Result<ProblemChange, Error> {
         problem.validate()?;
         let next = [("P", &problem.p), ("A", &problem.a), ("G", &problem.g)];
         for (original, (name, matrix)) in zip(&self.original, next) {
@@ -250,7 +257,13 @@ impl ScaledProblem {
             self.set_matrices(settings, &problem.c);
         }
         let same_limits = self.set_vectors(problem);
-        Ok(reuse && same_limits)
+        Ok(if !reuse {
+            ProblemChange::Matrices
+        } else if !same_limits {
+            ProblemChange::LimitLayout
+        } else {
+            ProblemChange::VectorsOnly
+        })
     }
 
     /// Scales the original matrices.
@@ -312,7 +325,7 @@ impl ScaledProblem {
                         sign,
                     };
                     if let Some(old) = self.limits.get_mut(self.h.len()) {
-                        unchanged &= old.row() == row && old.is_upper() == limit.is_upper();
+                        unchanged &= *old == limit;
                         *old = limit;
                     } else {
                         unchanged = false;

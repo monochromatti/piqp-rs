@@ -877,7 +877,11 @@ fn changed_matrices_and_scaling_use_the_supplied_solution_in_new_units() {
         match i {
             0 => problem.p.values_mut().iter_mut().for_each(|x| *x *= 1.2),
             1 => settings.scaling_iter = 0,
-            _ => settings.scale_cost = true,
+            _ => {
+                settings.scaling_iter = Settings::default().scaling_iter;
+                settings.scale_cost = true;
+                problem.c[0] = 10.;
+            }
         }
         problem.c[0] += 0.03;
         solver.set_settings(settings).unwrap();
@@ -927,4 +931,26 @@ fn enabling_refinement_discards_unshifted_factors() {
     let expected = reference.solve_from(&guess).unwrap();
     assert_eq!(expected.status, Status::Solved);
     assert_eq!(solver.solve(), expected);
+}
+
+#[test]
+fn a_rejected_prediction_restarts_from_the_saved_solution() {
+    let mut problem =
+        Problem::new(CscMatrix::from_rows(&[[1.]]), vec![-2.]).bounds(vec![-INF], vec![1.]);
+    let settings = Settings {
+        warm_start: true,
+        ..Settings::default()
+    };
+    let mut solver = Solver::new(&problem, settings).unwrap();
+    let guess = solver.solve().clone();
+    check_optimal(&problem, &guess, 1e-7);
+    // The old linearization keeps x near the upper bound, which is now inactive.
+    problem.c[0] = 0.;
+    solver.update(&problem).unwrap();
+    let mut reference = Solver::new(&problem, settings).unwrap();
+    let expected = reference.solve_from(&guess).unwrap();
+    let actual = solver.solve();
+    check_optimal(&problem, actual, 1e-7);
+    assert!(actual.info.iterations > 0);
+    assert_eq!(actual, expected);
 }

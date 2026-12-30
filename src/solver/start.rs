@@ -17,7 +17,7 @@
 //! leaves in the new problem, the change of `s` and `z` is of the same size as the
 //! error that is already there.
 
-use super::Solver;
+use super::{Guess, Solver, Start, Status};
 use crate::kkt::SolveCheck;
 use crate::ldlt::FactorError;
 use crate::scaled::Point;
@@ -72,10 +72,22 @@ impl Solver {
         Ok(())
     }
 
+    /// A rejected prediction may have changed every component of the point.
+    /// Reload the saved solution before preparing the ordinary warm start.
+    pub(super) fn warm_attempt(&mut self, guess: Guess) -> Option<Status> {
+        match guess {
+            Guess::PreviousSolution if self.predict_warm() => return Some(Status::Solved),
+            Guess::PreviousSolution => self.problem.load(&self.solution, &mut self.point),
+            Guess::Supplied => {}
+        }
+        self.warm_start();
+        self.iterate(Start::Warm)
+    }
+
     /// Moves the guess in `x`, `y` and `z` into the interior. The slacks follow from
     /// `x`, so a limit that the guess exceeds has a negative one, which the
     /// projection turns into a multiplier.
-    pub(super) fn warm_start(&mut self) {
+    fn warm_start(&mut self) {
         self.set_slacks();
         self.map_pairs(0.);
         self.evaluate();
@@ -89,27 +101,30 @@ impl Solver {
     /// in the new equations with zero change in the complementarity products,
     /// then project the pairs back into the interior. Only keep a point that
     /// passes the same optimality tests as any other iterate.
-    pub(super) fn predict_warm(&mut self) -> bool {
+    fn predict_warm(&mut self) -> bool {
         if !self.kkt.can_reuse(self.state.shift()) || self.settings.deadline().passed() {
             return false;
         }
-        self.evaluate();
-        let mut before = self.settings.error_ratio(&self.state.quality);
-        if self.settings.accepts(&self.state.quality) {
-            return true;
-        }
-        if !before.is_finite() {
-            return false;
-        }
-        // One pass measures contraction. Price the alternative using the
-        // previous successful solve. Charge each further pass to this budget
-        // so an optimistic forecast cannot extend it indefinitely.
-        let steps = self.previous_steps.min(self.settings.max_iter);
-        let budget = self.kkt.prediction_budget(!self.point.s.is_empty(), steps);
+        // Each Newton step needs at least one solve and one evaluation.
+        // Allow at most that many corrections, ignoring the saved factorizations.
+        let budget = self.previous_steps.min(self.settings.max_iter);
+        let mut before = None;
         for remaining in (0..=budget).rev() {
-            if self.settings.deadline().passed() {
+            self.evaluate();
+            let quality = &self.state.quality;
+            if self.settings.accepts(quality) {
+                let Point { x, y, z, s } = &self.point;
+                return x.iter().chain(y).chain(z).chain(s).all(|v| v.is_finite());
+            }
+            let now = self.settings.error_ratio(quality);
+            if remaining == 0
+                || !now.is_finite()
+                || self.settings.deadline().passed()
+                || before.is_some_and(|last| !worth_continuing(last, now, remaining))
+            {
                 return false;
             }
+            before = Some(now);
             let Some(mut factors) = self.kkt.previous(self.state.shift()) else {
                 return false;
             };
@@ -137,20 +152,6 @@ impl Solver {
             // Near a tie the map moves each component by at most sqrt(product).
             // A full warm-start product would disturb an already accurate point.
             self.map_pairs(f64::EPSILON * f64::EPSILON);
-            self.evaluate();
-            let now = self.settings.error_ratio(&self.state.quality);
-            let q = &self.state.quality;
-            if !now.is_finite() || !q.gap.size.is_finite() || !q.mu.is_finite() {
-                return false;
-            }
-            if self.settings.accepts(q) {
-                let Point { x, y, z, s } = &self.point;
-                return x.iter().chain(y).chain(z).chain(s).all(|v| v.is_finite());
-            }
-            if !worth_continuing(before, now, remaining) {
-                return false;
-            }
-            before = now;
         }
         false
     }

@@ -197,21 +197,6 @@ impl Factor {
         Ok((factor, entries))
     }
 
-    /// Approximate work of eliminating each column and of a full solve.
-    /// For d entries below a pivot, scale d entries and update d(d+1)/2
-    /// pairs. Both triangular substitutions touch d entries apiece.
-    pub fn work(&self) -> (f64, f64) {
-        let (mut factor, mut solve) = (0., 0.);
-        for run in &self.runs {
-            for d in run.shape.length..run.shape.rows() {
-                let d = d as f64;
-                factor += run.count as f64 * (1. + d + d * (d + 1.));
-                solve += run.count as f64 * (1. + 4. * d);
-            }
-        }
-        (factor, solve)
-    }
-
     /// Zeroes all stored entries and returns a view indexed by [`EntryPlace`].
     pub fn clear_values(&mut self, deadline: Deadline) -> Result<ValuesMut<'_>, FactorError> {
         // This takes long for a large factor, above all the first time.

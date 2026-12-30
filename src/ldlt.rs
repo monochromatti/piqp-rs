@@ -81,10 +81,6 @@ impl Ldlt {
         Ok((Self(factor), places))
     }
 
-    pub fn work(&self) -> (f64, f64) {
-        self.0.work()
-    }
-
     /// Zeroes all stored entries and returns a view to fill before [`factorize`](Self::factorize).
     pub fn clear_values(&mut self, deadline: Deadline) -> Result<ValuesMut<'_>, FactorError> {
         self.0.clear_values(deadline)

@@ -141,33 +141,8 @@ struct Direction {
     image: Vec<f64>,
 }
 
-/// Estimates from the fixed pattern, in scalar arithmetic operations.
-struct Work {
-    factor: f64,
-    solve: f64,
-    multiply: f64,
-}
-
-impl Work {
-    /// After the first prediction, compare additional passes with rebuilding
-    /// the ordinary warm start and taking `steps` Newton steps. The warm
-    /// start evaluates twice. Each step evaluates once and checks one
-    /// linear solve. With a shift every solve checks the linear residual.
-    /// This counts sparse kernels only, omitting optional refinement and
-    /// vector operations. It estimates relative work, not elapsed time.
-    fn prediction_budget(&self, has_limits: bool, shifted: bool, steps: usize) -> usize {
-        let solves = if has_limits { 2. } else { 1. };
-        let checks = if shifted { solves } else { 1. };
-        let restart = 2. * self.multiply
-            + steps as f64 * (self.factor + solves * self.solve + (1. + checks) * self.multiply);
-        let pass = self.solve + self.multiply * if shifted { 2. } else { 1. };
-        (restart / pass.max(1.)) as usize
-    }
-}
-
 pub(crate) struct KktSystem {
     factors: Ldlt,
-    work: Work,
     /// The places in the factorized matrix of the entries of `P` and of the diagonal.
     hessian: Vec<EntryPlace>,
     diagonal: Vec<EntryPlace>,
@@ -252,15 +227,7 @@ impl KktSystem {
         };
         let start = problem.hessian.nnz();
         let (limits, unknowns) = (2 * (m + n), || vec![0.; n + p + m]);
-        // A symmetric or paired forward/transpose product uses at most
-        // two multiply-adds per entry of P, A and G.
-        let (factor, solve) = factors.work();
         let mut system = Self {
-            work: Work {
-                factor,
-                solve,
-                multiply: 4. * entries.iter().sum::<usize>() as f64,
-            },
             factors,
             hessian: places[..start].to_vec(),
             diagonal: places[ends[1]..].to_vec(),
@@ -289,14 +256,18 @@ impl KktSystem {
                 DIRECTIONS
             ],
         };
-        system.update(problem);
+        system.update_matrices(problem);
         Ok(system)
     }
 
-    /// Follows a change in the values of the problem. Its patterns must be those of the
-    /// first one.
-    pub fn update(&mut self, problem: &ScaledProblem) {
+    /// A change of finite sides invalidates the linearization but preserves
+    /// products of the scaled matrix entries.
+    pub fn invalidate_factors(&mut self) {
         self.valid = false;
+    }
+
+    pub fn update_matrices(&mut self, problem: &ScaledProblem) {
+        self.invalidate_factors();
         for (block, rows) in [
             (&mut self.blocks.equalities, &problem.at),
             (&mut self.blocks.inequalities, &problem.gt),
@@ -390,22 +361,13 @@ impl KktSystem {
         Ok(Factored(self))
     }
 
-    pub fn prediction_budget(&self, has_limits: bool, steps: usize) -> usize {
-        self.work
-            .prediction_budget(has_limits, self.shift != 0., steps)
-    }
-
     pub fn can_reuse(&self, required: Shift) -> bool {
         self.valid && (required == Shift::None || self.shift != 0.)
     }
 
     /// Reuses the last linearization only while its matrix and limit layout survive.
     pub fn previous(&mut self, required: Shift) -> Option<Factored<'_>> {
-        if self.can_reuse(required) {
-            Some(Factored(self))
-        } else {
-            None
-        }
+        self.can_reuse(required).then_some(Factored(self))
     }
 
     /// Whether the last checked solution solves its system with a small error. A
@@ -617,25 +579,6 @@ fn for_each_product(rows: &CscMatrix, mut add: impl FnMut(usize, usize, f64)) {
 mod tests {
     use super::*;
     use crate::{Problem, Settings};
-
-    #[test]
-    fn prediction_work_tracks_the_linear_solver() {
-        let work = Work {
-            factor: 80.,
-            solve: 10.,
-            multiply: 10.,
-        };
-        assert_eq!(work.prediction_budget(true, false, 1), 7);
-        assert_eq!(work.prediction_budget(false, false, 1), 6);
-        assert_eq!(work.prediction_budget(true, true, 1), 5);
-        assert_eq!(work.prediction_budget(true, false, 2), 13);
-        let empty = Work {
-            factor: 0.,
-            solve: 0.,
-            multiply: 0.,
-        };
-        assert_eq!(empty.prediction_budget(false, false, 1), 0);
-    }
 
     /// `min ½ xᵀ P x` without constraints, for a diagonal `P` that is not scaled.
     fn unconstrained(diagonal: &[f64]) -> ScaledProblem {
