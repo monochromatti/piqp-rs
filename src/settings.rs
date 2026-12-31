@@ -138,8 +138,8 @@ impl ValidatedSettings {
         crate::vector::largest(&[scaled(q.primal), scaled(q.dual), gap])
     }
 
-    /// Whether a point is close enough to a solution.
-    pub fn accepts(&self, quality: &Quality) -> bool {
+    /// Whether the diagnostics are finite and the primal and gap tests pass.
+    pub fn meets_primal_and_gap_tolerances(&self, quality: &Quality) -> bool {
         // Scaling finite inputs can overflow. In particular, infinity <= infinity
         // must never count as satisfying a relative tolerance.
         quality.mu.is_finite()
@@ -148,7 +148,8 @@ impl ValidatedSettings {
             && quality.gap.size.is_finite()
             && quality.gap.terms.is_finite()
             && self.accurate(quality.primal)
-            && self.accurate(quality.dual)
+            && quality.dual.size.is_finite()
+            && quality.dual.terms.is_finite()
             && (!self.check_duality_gap || quality.gap.size <= self.allowed_gap(quality))
     }
     pub fn accurate(&self, error: Violation) -> bool {

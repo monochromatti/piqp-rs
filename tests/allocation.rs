@@ -99,4 +99,21 @@ fn updates_and_solves_allocate_nothing() {
             }
         }
     }
+
+    // An exact equality at the tolerance cannot be decided by the fast bound.
+    let problem = Problem::new(CscMatrix::zeros(1, 1), vec![0.])
+        .equalities(CscMatrix::from_rows(&[[1.]]), vec![0.]);
+    let settings = Settings {
+        max_iter: 0,
+        eps_abs: 1.,
+        eps_rel: 0.,
+        ..Settings::default()
+    };
+    let mut solver = Solver::new(&problem, settings).unwrap();
+    let mut guess = solver.solution().clone();
+    guess.y[0] = 1.;
+    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    let status = solver.solve_from(&guess).unwrap().status;
+    assert_eq!(ALLOCATIONS.load(Ordering::Relaxed) - before, 0);
+    assert_eq!(status, Status::Solved);
 }

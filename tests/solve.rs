@@ -1015,3 +1015,58 @@ fn nested_cancellation_does_not_certify_a_bad_guess() {
         }
     }
 }
+
+#[test]
+fn returned_stationarity_agrees_with_the_exact_tolerance_boundary() {
+    let problem = Problem::new(CscMatrix::zeros(1, 1), vec![0.])
+        .equalities(CscMatrix::from_rows(&[[1.]; 3]), vec![0.; 3]);
+    let settings = Settings {
+        max_iter: 0,
+        scaling_iter: 0,
+        eps_abs: 1.,
+        eps_rel: 0.,
+        ..Settings::default()
+    };
+    let mut solver = Solver::new(&problem, settings).unwrap();
+    let mut guess = solver.solution().clone();
+    for (tail, status) in [
+        ([0., 0.], Status::Solved),
+        ([2_f64.powi(-53), 2_f64.powi(-107)], Status::MaxIterations),
+    ] {
+        guess.y.copy_from_slice(&[1., tail[0], tail[1]]);
+        assert_eq!(solver.solve_from(&guess).unwrap().status, status);
+    }
+}
+
+#[test]
+fn zero_budget_prediction_checks_the_exported_stationarity() {
+    let mut problem = Problem::new(CscMatrix::from_rows(&[[1.]]), vec![0.]);
+    let settings = Settings {
+        warm_start: true,
+        max_iter: 0,
+        scaling_iter: 0,
+        eps_abs: 1.,
+        eps_rel: 0.,
+        check_duality_gap: false,
+        ..Settings::default()
+    };
+    let mut solver = Solver::new(&problem, settings).unwrap();
+    // Build the reusable factors, then supply an exactly representable point.
+    let mut guess = solver.solve().clone();
+    assert_eq!(guess.status, Status::Solved);
+    guess.x[0] = 2_f64.powi(-53);
+    assert_eq!(solver.solve_from(&guess).unwrap().status, Status::Solved);
+
+    problem.c[0] = 1_f64.next_down();
+    solver.update(&problem).unwrap();
+    let on_boundary = solver.solve();
+    assert_eq!(on_boundary.status, Status::Solved);
+    assert_eq!(on_boundary.x, guess.x);
+    assert_eq!(on_boundary.info.iterations, 0);
+
+    problem.c[0] = 1.;
+    solver.update(&problem).unwrap();
+    let above_boundary = solver.solve();
+    assert_eq!(above_boundary.info.dual_residual, 1.);
+    assert_eq!(above_boundary.status, Status::MaxIterations);
+}

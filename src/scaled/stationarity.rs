@@ -6,6 +6,11 @@
 //! the same binary64 values that we would return. Feed its negative back
 //! into the scaled Newton equations as well as reporting its norm.
 
+mod certificate;
+mod exact;
+
+use std::iter::zip;
+
 use super::{Point, ScaledProblem, Violation};
 use crate::settings::ValidatedSettings;
 use crate::vector::{larger, largest};
@@ -116,6 +121,53 @@ impl Sum {
     }
 }
 
+/// The three stationarity contributions in caller units. Both checks
+/// consume exactly these terms, including the same triangle of P.
+struct Row<P, F> {
+    cost: f64,
+    bounds: [f64; 2],
+    curvature: P,
+    force: F,
+}
+
+fn rows<'a>(
+    problem: &'a ScaledProblem,
+    v: &'a Solution,
+    mirrored: &'a [(usize, usize)],
+) -> impl Iterator<
+    Item = Row<impl Iterator<Item = (f64, f64)> + 'a, impl Iterator<Item = (f64, f64)> + 'a>,
+> + 'a {
+    let [p, a, g] = &problem.original;
+    let row_index = |(_, k)| p.row_idx()[k];
+    let mut reflected = mirrored
+        .chunk_by(move |&a, &b| row_index(a) == row_index(b))
+        .peekable();
+    problem
+        .original_c
+        .iter()
+        .enumerate()
+        .map(move |(j, &cost)| {
+            let reflected = reflected
+                .next_if(|chunk| row_index(chunk[0]) == j)
+                .unwrap_or(&[]);
+            let curvature = p
+                .column(j)
+                .take_while(move |&(i, _)| i <= j)
+                .map(|(i, a)| (a, v.x[i]))
+                .chain(reflected.iter().map(|&(i, k)| (p.values()[k], v.x[i])));
+            let force = a.column(j).map(|(i, a)| (a, v.y[i])).chain(
+                g.column(j)
+                    .flat_map(|(i, a)| [(a, v.z_upper[i]), (-a, v.z_lower[i])]),
+            );
+            Row {
+                cost,
+                bounds: [v.x_upper_z[j], -v.x_lower_z[j]],
+                curvature,
+                force,
+            }
+        })
+}
+
 impl Stationarity {
     pub fn new(problem: &ScaledProblem) -> Self {
         let [p, a, g] = &problem.original;
@@ -143,6 +195,25 @@ impl Stationarity {
         }
     }
 
+    /// Checks the stationarity of exactly the values we would export.
+    pub fn certifies(
+        &mut self,
+        problem: &ScaledProblem,
+        point: &Point,
+        settings: &ValidatedSettings,
+    ) -> bool {
+        let v = &mut self.candidate;
+        problem.store(point, v);
+        if v.check_guess(problem.n, problem.p, problem.m).is_err() {
+            return false;
+        }
+        certificate::certifies(
+            || rows(problem, v, &self.mirrored),
+            settings,
+            problem.size_c,
+        )
+    }
+
     pub(super) fn refine(
         &mut self,
         problem: &ScaledProblem,
@@ -156,40 +227,31 @@ impl Stationarity {
         }
         let v = &mut self.candidate;
         problem.store(point, v);
-        let [p, a, g] = &problem.original;
-        let mut mirrored = self.mirrored.iter().copied().peekable();
         let mut terms = problem.size_c;
         let mut size = 0.;
-        for (j, r) in residual.iter_mut().enumerate() {
+        for (j, (r, row)) in zip(residual, rows(problem, v, &self.mirrored)).enumerate() {
             let force = &mut self.force;
             force.0.clear();
-            force.add(v.x_upper_z[j]);
-            force.add(-v.x_lower_z[j]);
-            for (i, value) in a.column(j) {
-                force.add_product(value, v.y[i]);
+            for bound in row.bounds {
+                force.add(bound);
             }
-            for (i, value) in g.column(j) {
-                force.add_product(value, v.z_upper[i]);
-                force.add_product(-value, v.z_lower[i]);
+            for (coefficient, value) in row.force {
+                force.add_product(coefficient, value);
             }
             let px = &mut self.px;
             px.0.clear();
-            for (i, value) in p.column(j).take_while(|&(i, _)| i <= j) {
-                px.add_product(value, v.x[i]);
-            }
-            while let Some((i, k)) = mirrored.next_if(|&(_, k)| p.row_idx()[k] == j) {
-                px.add_product(p.values()[k], v.x[i]);
+            for (coefficient, value) in row.curvature {
+                px.add_product(coefficient, value);
             }
             terms = larger(terms, larger(px.value().abs(), force.value().abs()));
             for &part in &px.0 {
                 force.add(part);
             }
-            force.add(problem.original_c[j]);
+            force.add(row.cost);
             let value = force.value();
             size = larger(size, value.abs());
             *r = -value * (problem.d[j] * problem.gamma);
         }
-        debug_assert!(mirrored.next().is_none());
         Violation { size, terms }
     }
 }

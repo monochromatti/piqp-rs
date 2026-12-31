@@ -414,7 +414,7 @@ impl Solver {
         self.recenter(DualPrimal::both(true));
         self.evaluate();
         let mut now = self.state.quality;
-        if settings.accepts(&now) {
+        if self.current_point_is_solved() {
             return Some(Status::Solved);
         }
         for step in 1..=settings.max_iter - self.state.iterations {
@@ -445,7 +445,7 @@ impl Solver {
             self.move_point();
             self.evaluate();
             let last = replace(&mut now, self.state.quality);
-            if settings.accepts(&now) {
+            if self.current_point_is_solved() {
                 self.previous_steps = step;
                 return Some(Status::Solved);
             }
@@ -640,6 +640,15 @@ impl Solver {
                 *v += length * dv;
             }
         }
+    }
+
+    /// All successful exits check the returned stationarity in caller units.
+    fn current_point_is_solved(&mut self) -> bool {
+        self.settings
+            .meets_primal_and_gap_tolerances(&self.state.quality)
+            && self
+                .stationarity
+                .certifies(&self.problem, &self.point, &self.settings)
     }
 
     /// Updates the residual and the quality of the current point.

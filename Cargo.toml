@@ -10,6 +10,7 @@ readme = "README.md"
 include = ["/src/**", "/tests/**", "/examples/**", "/README.md", "/LICENSE", "/LICENSE-PIQP"]
 
 [dependencies]
+bnum = { version = "0.14.4", default-features = false }
 faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg"] }
 thiserror = "2"
 

@@ -111,12 +111,11 @@ impl Solver {
         let mut before = None;
         for remaining in (0..=budget).rev() {
             self.evaluate();
-            let quality = &self.state.quality;
-            if self.settings.accepts(quality) {
+            if self.current_point_is_solved() {
                 let Point { x, y, z, s } = &self.point;
                 return x.iter().chain(y).chain(z).chain(s).all(|v| v.is_finite());
             }
-            let now = self.settings.error_ratio(quality);
+            let now = self.settings.error_ratio(&self.state.quality);
             if remaining == 0
                 || !now.is_finite()
                 || self.settings.deadline().passed()

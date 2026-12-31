@@ -41,7 +41,10 @@ pub struct Info {
     pub duality_gap: f64,
     /// Largest violation of a constraint.
     pub primal_residual: f64,
-    /// Largest component of the gradient of the Lagrangian.
+    /// Approximation to the largest absolute component of the Lagrangian gradient.
+    ///
+    /// The solver checks stationarity separately on the returned values. This
+    /// estimate can round to the tolerance even when the exact check fails.
     pub dual_residual: f64,
     /// Mean product of a slack and its multiplier, in scaled units.
     pub mu: f64,
