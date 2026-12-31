@@ -106,10 +106,6 @@ impl Sum {
     }
 
     fn add_product(&mut self, coefficient: f64, value: f64) {
-        // Coefficients are finite. Missing inequality sides have zero multipliers.
-        if value == 0. {
-            return;
-        }
         let high = coefficient * value;
         self.add(high);
         self.add(coefficient.mul_add(value, -high));
