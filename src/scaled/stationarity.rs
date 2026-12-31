@@ -105,10 +105,14 @@ impl Sum {
         }
     }
 
-    fn product(&mut self, x: f64, y: f64) {
-        let high = x * y;
+    fn add_product(&mut self, coefficient: f64, value: f64) {
+        // Coefficients are finite. Missing inequality sides have zero multipliers.
+        if value == 0. {
+            return;
+        }
+        let high = coefficient * value;
         self.add(high);
-        self.add(x.mul_add(y, -high));
+        self.add(coefficient.mul_add(value, -high));
     }
 
     fn value(&self) -> f64 {
@@ -158,7 +162,7 @@ impl Stationarity {
         problem.store(point, v);
         let [p, a, g] = &problem.original;
         let mut mirrored = self.mirrored.iter().copied().peekable();
-        let mut terms = largest(&problem.original_c);
+        let mut terms = problem.size_c;
         let mut size = 0.;
         for (j, r) in residual.iter_mut().enumerate() {
             let force = &mut self.force;
@@ -166,19 +170,19 @@ impl Stationarity {
             force.add(v.x_upper_z[j]);
             force.add(-v.x_lower_z[j]);
             for (i, value) in a.column(j) {
-                force.product(value, v.y[i]);
+                force.add_product(value, v.y[i]);
             }
             for (i, value) in g.column(j) {
-                force.product(value, v.z_upper[i]);
-                force.product(-value, v.z_lower[i]);
+                force.add_product(value, v.z_upper[i]);
+                force.add_product(-value, v.z_lower[i]);
             }
             let px = &mut self.px;
             px.0.clear();
             for (i, value) in p.column(j).take_while(|&(i, _)| i <= j) {
-                px.product(value, v.x[i]);
+                px.add_product(value, v.x[i]);
             }
             while let Some((i, k)) = mirrored.next_if(|&(_, k)| p.row_idx()[k] == j) {
-                px.product(p.values()[k], v.x[i]);
+                px.add_product(p.values()[k], v.x[i]);
             }
             terms = larger(terms, larger(px.value().abs(), force.value().abs()));
             for &part in &px.0 {

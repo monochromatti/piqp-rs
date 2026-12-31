@@ -347,7 +347,7 @@ impl ScaledProblem {
             }
         }
         self.inequality_limits = inequality_limits;
-        self.size_c = self.dual_norm(&self.c);
+        self.size_c = largest(&self.original_c);
         self.size_bh = self.primal_norm(&self.b, &self.h);
         unchanged &= self.limits.len() == self.h.len();
         self.limits.truncate(self.h.len());
