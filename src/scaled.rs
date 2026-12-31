@@ -21,6 +21,9 @@
 //! norms, objectives and [`Solution`]s are in the units of the caller.
 
 mod optimality;
+mod stationarity;
+use stationarity::Roundoff;
+pub(crate) use stationarity::Stationarity;
 
 use crate::problem::INFINITE;
 use crate::settings::ValidatedSettings;
@@ -181,6 +184,8 @@ pub(crate) struct ScaledProblem {
     size_bh: f64,
     /// `P`, `A` and `G` as the caller stated them. Their patterns must not change.
     original: [CscMatrix; 3],
+    original_c: Vec<f64>,
+    roundoff: Roundoff,
     /// The passes of equilibration that led to the present factors, if these depend
     /// on the matrices alone.
     equilibrated: Option<usize>,
@@ -225,6 +230,8 @@ impl ScaledProblem {
             size_c: 0.,
             size_bh: 0.,
             original: [&problem.p, &problem.a, &problem.g].map(CscMatrix::clone),
+            original_c: vec![0.; n],
+            roundoff: Roundoff::default(),
             equilibrated: None,
             position: [a_position, g_position],
             norms: [vec![0.; n], vec![0.; p], vec![0.; m + n]],
@@ -280,6 +287,7 @@ impl ScaledProblem {
             }
         }
         self.equilibrate(settings, c);
+        self.roundoff = Roundoff::new(self);
         self.equilibrated = (!settings.scale_cost).then_some(settings.scaling_iter);
 
         self.hessian.scale(self.gamma, &self.d);
@@ -301,6 +309,7 @@ impl ScaledProblem {
 
     /// Returns whether every finite limit kept its row and sign.
     fn set_vectors(&mut self, problem: &Problem) -> bool {
+        self.original_c.copy_from_slice(&problem.c);
         for (c, (next, d)) in zip(&mut self.c, zip(&problem.c, &self.d)) {
             *c = next * d * self.gamma;
         }
@@ -338,7 +347,7 @@ impl ScaledProblem {
             }
         }
         self.inequality_limits = inequality_limits;
-        self.size_c = self.dual_norm(&self.c);
+        self.size_c = largest(&self.original_c);
         self.size_bh = self.primal_norm(&self.b, &self.h);
         unchanged &= self.limits.len() == self.h.len();
         self.limits.truncate(self.h.len());

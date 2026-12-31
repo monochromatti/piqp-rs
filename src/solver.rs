@@ -20,7 +20,9 @@ mod start;
 
 use crate::kkt::{KktSystem, Shift, SolveCheck};
 use crate::ldlt::FactorError;
-use crate::scaled::{Point, ProblemChange, Quality, RowBuffers, ScaledProblem, Violation};
+use crate::scaled::{
+    Point, ProblemChange, Quality, RowBuffers, ScaledProblem, Stationarity, Violation,
+};
 use crate::settings::ValidatedSettings;
 use crate::solution::check_guess;
 use crate::vector::{dot, longest_step};
@@ -117,6 +119,7 @@ pub struct Solver {
     problem: ScaledProblem,
     kkt: KktSystem,
     solution: Solution,
+    stationarity: Stationarity,
 
     /// The iterate `(x, y, z, s)`.
     point: Point,
@@ -270,6 +273,7 @@ impl Solver {
             settings,
             kkt,
             solution: Solution::zeros(scaled.n, scaled.p, scaled.m),
+            stationarity: Stationarity::new(&scaled),
             point: point(),
             center: pd(),
             residual: pd(),
@@ -410,7 +414,7 @@ impl Solver {
         self.recenter(DualPrimal::both(true));
         self.evaluate();
         let mut now = self.state.quality;
-        if settings.accepts(&now) {
+        if self.current_point_is_solved() {
             return Some(Status::Solved);
         }
         for step in 1..=settings.max_iter - self.state.iterations {
@@ -441,7 +445,7 @@ impl Solver {
             self.move_point();
             self.evaluate();
             let last = replace(&mut now, self.state.quality);
-            if settings.accepts(&now) {
+            if self.current_point_is_solved() {
                 self.previous_steps = step;
                 return Some(Status::Solved);
             }
@@ -638,11 +642,27 @@ impl Solver {
         }
     }
 
+    /// All successful exits check the returned stationarity in caller units.
+    fn current_point_is_solved(&mut self) -> bool {
+        self.settings
+            .meets_primal_and_gap_tolerances(&self.state.quality)
+            && self
+                .stationarity
+                .certifies(&self.problem, &self.point, &self.settings)
+    }
+
     /// Updates the residual and the quality of the current point.
     fn evaluate(&mut self) {
         let (point, residual) = (&self.point, &mut self.residual);
         let (forces, rows) = (&mut self.step.x, &mut self.rows);
-        self.state.quality = self.problem.evaluate(point, residual, forces, rows);
+        self.state.quality = self.problem.evaluate(
+            point,
+            residual,
+            forces,
+            rows,
+            &mut self.stationarity,
+            &self.settings,
+        );
     }
 
     /// Moves the center of the variables or of the multipliers to the iterate.
@@ -672,5 +692,29 @@ impl Solver {
             self.state.dual.weight * x < FAR_FROM_CENTER,
             self.state.primal.weight * y < FAR_FROM_CENTER,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CscMatrix;
+
+    #[test]
+    fn corrected_gradient_drives_the_scaled_newton_equation() {
+        // One equilibration pass makes D = E = 1/2. The middle multiplier
+        // contributes 2 to the original gradient, hence -1 to the scaled RHS.
+        let problem = Problem::new(CscMatrix::from_rows(&[[0.]]), vec![0.])
+            .equalities(CscMatrix::from_rows(&[[4.]; 3]), vec![0.; 3]);
+        let settings = Settings {
+            scaling_iter: 1,
+            ..Settings::default()
+        };
+        let mut solver = Solver::new(&problem, settings).unwrap();
+        let big = 2_f64.powi(54);
+        solver.point.y.copy_from_slice(&[big, 1., -big]);
+        solver.evaluate();
+        assert_eq!(solver.state.quality.dual.size, 2.);
+        assert_eq!(solver.residual.x, [-1.]);
     }
 }

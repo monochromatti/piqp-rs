@@ -954,3 +954,119 @@ fn a_rejected_prediction_restarts_from_the_saved_solution() {
     assert!(actual.info.iterations > 0);
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn stationarity_uses_both_halves_of_the_hessian_after_an_update() {
+    // Only the mirrored entry leaves a residual. The first row of P x
+    // rounds from big + 1 to big, while big + 4 is exactly representable.
+    let big = 2_f64.powi(54);
+    let mut p = CscMatrix::from_rows(&[[1., 1.], [7., 4.]]);
+    let upper_01 = 2; // The (0, 1) entry in column-major order.
+    p.values_mut()[upper_01] = 0.;
+    let mut problem = Problem::new(p, vec![0.; 2]);
+    let settings = Settings {
+        max_iter: 0,
+        eps_rel: 0.,
+        check_duality_gap: false,
+        ..Settings::default()
+    };
+    let mut solver = Solver::new(&problem, settings).unwrap();
+    let mut guess = solver.solution().clone();
+    guess.x.copy_from_slice(&[big, 1.]);
+    problem.p.values_mut()[upper_01] = 1.;
+    problem.c.copy_from_slice(&[-big, -big - 4.]);
+    solver.update(&problem).unwrap();
+    let result = solver.solve_from(&guess).unwrap();
+    assert_eq!(result.status, Status::MaxIterations);
+    assert_eq!(result.info.dual_residual, 1.);
+}
+
+#[test]
+fn nested_cancellation_does_not_certify_a_bad_guess() {
+    let large = [2_f64.powi(162), 2_f64.powi(108), 2_f64.powi(54)];
+    for levels in 1..=large.len() {
+        let terms = &large[large.len() - levels..];
+        for middle in [1., 0.] {
+            let mut y = terms.to_vec();
+            y.push(1.);
+            y.push(middle - 1.);
+            y.extend(terms.iter().map(|v| -v));
+            let problem = Problem::new(CscMatrix::from_rows(&[[0.]]), vec![0.]).equalities(
+                CscMatrix::from_rows(&vec![[1.]; y.len()]),
+                vec![0.; y.len()],
+            );
+            let settings = Settings {
+                max_iter: 0,
+                ..Settings::default()
+            };
+            let mut solver = Solver::new(&problem, settings).unwrap();
+            let mut guess = solver.solution().clone();
+            guess.y = y;
+            let result = solver.solve_from(&guess).unwrap();
+            assert_eq!(result.info.dual_residual, middle);
+            assert_eq!(
+                result.status,
+                if middle == 0. {
+                    Status::Solved
+                } else {
+                    Status::MaxIterations
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn returned_stationarity_agrees_with_the_exact_tolerance_boundary() {
+    let problem = Problem::new(CscMatrix::zeros(1, 1), vec![0.])
+        .equalities(CscMatrix::from_rows(&[[1.]; 3]), vec![0.; 3]);
+    let settings = Settings {
+        max_iter: 0,
+        scaling_iter: 0,
+        eps_abs: 1.,
+        eps_rel: 0.,
+        ..Settings::default()
+    };
+    let mut solver = Solver::new(&problem, settings).unwrap();
+    let mut guess = solver.solution().clone();
+    for (tail, status) in [
+        ([0., 0.], Status::Solved),
+        ([2_f64.powi(-53), 2_f64.powi(-107)], Status::MaxIterations),
+    ] {
+        guess.y.copy_from_slice(&[1., tail[0], tail[1]]);
+        assert_eq!(solver.solve_from(&guess).unwrap().status, status);
+    }
+}
+
+#[test]
+fn zero_budget_prediction_checks_the_exported_stationarity() {
+    let mut problem = Problem::new(CscMatrix::from_rows(&[[1.]]), vec![0.]);
+    let settings = Settings {
+        warm_start: true,
+        max_iter: 0,
+        scaling_iter: 0,
+        eps_abs: 1.,
+        eps_rel: 0.,
+        check_duality_gap: false,
+        ..Settings::default()
+    };
+    let mut solver = Solver::new(&problem, settings).unwrap();
+    // Build the reusable factors, then supply an exactly representable point.
+    let mut guess = solver.solve().clone();
+    assert_eq!(guess.status, Status::Solved);
+    guess.x[0] = 2_f64.powi(-53);
+    assert_eq!(solver.solve_from(&guess).unwrap().status, Status::Solved);
+
+    problem.c[0] = 1_f64.next_down();
+    solver.update(&problem).unwrap();
+    let on_boundary = solver.solve();
+    assert_eq!(on_boundary.status, Status::Solved);
+    assert_eq!(on_boundary.x, guess.x);
+    assert_eq!(on_boundary.info.iterations, 0);
+
+    problem.c[0] = 1.;
+    solver.update(&problem).unwrap();
+    let above_boundary = solver.solve();
+    assert_eq!(above_boundary.info.dual_residual, 1.);
+    assert_eq!(above_boundary.status, Status::MaxIterations);
+}
