@@ -172,7 +172,7 @@ On an Intel Xeon Platinum 8370C, this cut total update and solve time by
 Results vary by workload and CPU. The binary may fail on processors that
 lack instructions used by the build.
 
-The comparison uses the [C++ solver](https://github.com/PREDICT-EPFL/piqp), version
+The comparison below uses the [C++ solver](https://github.com/PREDICT-EPFL/piqp), version
 0.8.1. Both run with their default settings on one thread.
 
 | Test set | Problems | Solved | Solved by C++ | Time relative to C++ |
