@@ -160,7 +160,19 @@ programs.
 
 ## Performance
 
-The comparison uses the [C++ solver](https://github.com/PREDICT-EPFL/piqp), version
+If you build and run your application on the same machine, you can let Rust
+use the CPU instructions available there.
+
+```sh
+RUSTFLAGS="-C target-cpu=native" cargo build --release
+```
+
+On an Intel Xeon Platinum 8370C, this cut total update and solve time by
+[14% across 114 repeated-solve sequences](https://github.com/monochromatti/piqp-rs/issues/18#issuecomment-8275941308).
+Results vary by workload and CPU. The binary may fail on processors that
+lack instructions used by the build.
+
+The comparison below uses the [C++ solver](https://github.com/PREDICT-EPFL/piqp), version
 0.8.1. Both run with their default settings on one thread.
 
 | Test set | Problems | Solved | Solved by C++ | Time relative to C++ |
