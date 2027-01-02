@@ -209,7 +209,7 @@ impl CscMatrix {
         (0..self.ncols).flat_map(|j| self.column(j).map(move |(i, v)| (i, j, v)))
     }
 
-    fn range(&self, j: usize) -> Range<usize> {
+    pub(crate) fn range(&self, j: usize) -> Range<usize> {
         self.col_ptr[j]..self.col_ptr[j + 1]
     }
     /// The rows and values of one column.
@@ -287,6 +287,26 @@ impl CscMatrix {
 #[repr(transparent)]
 pub(crate) struct UpperTriangular(CscMatrix);
 
+/// The upper triangle's compressed-column structure, without numeric values.
+#[derive(Clone, Copy)]
+pub(crate) struct UpperPattern<'a> {
+    pub col_ptr: &'a [usize],
+    pub row_idx: &'a [usize],
+}
+
+impl UpperPattern<'_> {
+    pub fn ncols(&self) -> usize {
+        self.col_ptr.len() - 1
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.col_ptr
+            .windows(2)
+            .enumerate()
+            .flat_map(|(j, w)| self.row_idx[w[0]..w[1]].iter().map(move |&i| (i, j)))
+    }
+}
+
 impl Deref for UpperTriangular {
     type Target = CscMatrix;
 
@@ -299,10 +319,19 @@ impl Deref for UpperTriangular {
 impl UpperTriangular {
     /// The zero upper triangle holding the given `(row, column)` places with `row ≤ column`,
     /// and the position of each place among its entries.
+    #[cfg(test)]
     pub fn from_places(n: usize, places: Vec<(usize, usize)>) -> (Self, Vec<usize>) {
         debug_assert!(places.iter().all(|&(i, j)| i <= j && j < n));
         let (matrix, position) = CscMatrix::from_places(n, n, places);
         (Self(matrix), position)
+    }
+
+    #[cfg(test)]
+    pub fn pattern(&self) -> UpperPattern<'_> {
+        UpperPattern {
+            col_ptr: self.col_ptr(),
+            row_idx: self.row_idx(),
+        }
     }
 
     pub fn values_mut(&mut self) -> &mut [f64] {

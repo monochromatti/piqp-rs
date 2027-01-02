@@ -149,6 +149,137 @@ fn solve(problem: &Problem, kkt_form: KktForm) -> Solution {
     Solver::new(problem, settings).unwrap().solve().clone()
 }
 
+#[test]
+fn setup_memory_limit_rejects_wide_condensed_rows_before_expansion() {
+    let n = 10_000;
+    let wide_row = CscMatrix::from_triplets(1, n, (0..n).map(|j| (0, j, 1.))).unwrap();
+    let problem = Problem::new(CscMatrix::zeros(n, n), vec![0.; n]).inequalities(
+        wide_row,
+        vec![-INF],
+        vec![0.],
+    );
+    let limit_bytes = 2 * 1024 * 1024;
+    let settings = Settings {
+        kkt_form: KktForm::CondenseInequalities,
+        setup_memory_limit: Some(limit_bytes),
+        ..Settings::default()
+    };
+
+    let error = match Solver::new(&problem, settings) {
+        Ok(_) => panic!("the setup memory limit should reject this matrix"),
+        Err(error) => error,
+    };
+    assert!(matches!(
+        error,
+        Error::SetupMemoryLimit {
+            estimated_bytes,
+            limit_bytes: found_limit,
+        } if estimated_bytes > limit_bytes && found_limit == limit_bytes
+    ));
+    let selective = Settings {
+        kkt_form: KktForm::CondenseInequalitiesUpTo(16),
+        ..settings
+    };
+    assert!(Solver::new(&problem, selective).is_ok());
+
+    assert!(matches!(
+        Solver::new(
+            &problem,
+            Settings {
+                kkt_form: KktForm::Full,
+                setup_memory_limit: Some(1),
+                ..settings
+            },
+        ),
+        Err(Error::SetupMemoryLimit { limit_bytes: 1, .. })
+    ));
+}
+
+#[test]
+fn selective_condensation_preserves_original_rows_after_an_update() {
+    let n = 22;
+    let p = CscMatrix::from_triplets(n, n, (0..n).map(|j| (j, j, 1.))).unwrap();
+    // Interleave explicit rows and condensed rows, including a condensed row
+    // wide enough to recompute its products. The first explicit row starts free.
+    let entries = [2, 20, 17, 19, 2]
+        .into_iter()
+        .enumerate()
+        .flat_map(|(i, width)| (0..width).map(move |j| (i, j, 1.)));
+    let g = CscMatrix::from_triplets(5, n, entries).unwrap();
+    let a = CscMatrix::from_triplets(1, n, [(0, n - 1, 1.)]).unwrap();
+    let mut problem = Problem::new(p, vec![-1.; n])
+        .equalities(a, vec![0.25])
+        .inequalities(g, vec![-INF; 5], vec![1.1, INF, 8., 9., 1.]);
+    let mut solver = Solver::new(
+        &problem,
+        Settings {
+            kkt_form: KktForm::CondenseInequalitiesUpTo(17),
+            warm_start: true,
+            always_refine: true,
+            ..Settings::default()
+        },
+    )
+    .unwrap();
+
+    let compare = |problem: &Problem, solution: &Solution| {
+        check_optimal(problem, solution, 1e-6);
+        let full = solve(problem, KktForm::Full);
+        assert!((solution.info.primal_objective - full.info.primal_objective).abs() < 1e-6);
+    };
+    compare(&problem, solver.solve());
+    problem.h_upper[1] = 8.2;
+    for v in problem.g.values_mut() {
+        *v *= 0.99;
+    }
+    solver.update(&problem).unwrap();
+    compare(&problem, solver.solve());
+
+    // Toggle a condensed row without rebuilding its cached products.
+    problem.h_upper[4] = INF;
+    solver.update(&problem).unwrap();
+    compare(&problem, solver.solve());
+}
+
+#[test]
+fn condensing_a_free_row_does_not_apply_its_overflowing_products() {
+    let p = CscMatrix::from_rows(&[[1., 0.], [0., 1.]]);
+    let g = CscMatrix::from_rows(&[[1e155, 0.], [1., 1.]]);
+    let problem = Problem::new(p, vec![-1.; 2]).inequalities(g, vec![-INF; 2], vec![INF, 1.]);
+    for kkt_form in [
+        KktForm::CondenseInequalitiesUpTo(1),
+        KktForm::CondenseInequalities,
+    ] {
+        let mut solver = Solver::new(
+            &problem,
+            Settings {
+                kkt_form,
+                scaling_iter: 0,
+                always_refine: true,
+                ..Settings::default()
+            },
+        )
+        .unwrap();
+        check_optimal(&problem, solver.solve(), 1e-6);
+    }
+}
+
+#[test]
+fn setup_rejects_a_condensed_row_larger_than_the_factor_index_space() {
+    // This row alone contributes more than u32::MAX distinct pattern entries.
+    let n = 92_682;
+    let g = CscMatrix::from_triplets(1, n, (0..n).map(|j| (0, j, 1.))).unwrap();
+    let problem =
+        Problem::new(CscMatrix::zeros(n, n), vec![0.; n]).inequalities(g, vec![-INF], vec![1.]);
+    let settings = Settings {
+        kkt_form: KktForm::CondenseInequalities,
+        ..Settings::default()
+    };
+    assert!(matches!(
+        Solver::new(&problem, settings),
+        Err(Error::Factorization(_))
+    ));
+}
+
 /// Repeatable pseudorandom numbers in `[0, 1)`.
 struct Random(u64);
 
@@ -469,6 +600,13 @@ fn new_settings_apply_to_the_next_solve() {
                 ..coarse
             },
             "kkt_form",
+        ),
+        (
+            Settings {
+                setup_memory_limit: Some(1),
+                ..coarse
+            },
+            "setup_memory_limit",
         ),
         (
             Settings {

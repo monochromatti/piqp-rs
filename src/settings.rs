@@ -48,6 +48,13 @@ pub struct Settings {
     pub warm_start: bool,
     /// Which multipliers are eliminated from the linear systems.
     pub kkt_form: KktForm,
+    /// Maximum estimated memory, in bytes, for KKT pattern assembly.
+    ///
+    /// All KKT forms are checked after problem scaling and before expanding any row pairs.
+    /// The conservative estimate covers pattern assembly, factor-entry maps and cached
+    /// products. It excludes scaling, ordering and factorization storage.
+    /// `None` disables this check.
+    pub setup_memory_limit: Option<usize>,
     /// Passes of Ruiz equilibration. Zero solves the problem unscaled.
     pub scaling_iter: usize,
     /// Whether equilibration also scales the objective.
@@ -102,6 +109,7 @@ impl Default for Settings {
             deadline: None,
             warm_start: false,
             kkt_form: KktForm::Full,
+            setup_memory_limit: None,
             scaling_iter: 10,
             scale_cost: false,
             rho_init: 1e-6,
