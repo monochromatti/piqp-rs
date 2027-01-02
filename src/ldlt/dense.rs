@@ -25,7 +25,7 @@ use std::array::from_fn;
 /// The largest number of columns with unrolled loops. The solves take wider blocks in
 /// groups of as many.
 pub(super) const NARROW: usize = 4;
-/// The columns that are eliminated one by one before the later ones change.
+/// Number of columns updated together by the preceding panels.
 const PANEL: usize = 16;
 /// The columns that one [`outer_product`] gives at most.
 pub(super) const TARGETS: usize = 32;
@@ -94,9 +94,36 @@ pub(super) fn eliminate(
                 }
             }
         }
-        regular &= eliminate_panel(block, height, shift, start, end);
+        regular &= eliminate_pairs(block, height, shift, start, end);
     }
     regular.then_some(()).ok_or(FactorError::Singular)
+}
+
+/// Eliminate each pair, including the first pivot’s effect on the second.
+/// Apply both changes to the rest of the panel in pivot order, in one pass.
+fn eliminate_pairs(
+    block: &mut [f64],
+    height: usize,
+    shift: f64,
+    mut start: usize,
+    end: usize,
+) -> bool {
+    let mut regular = true;
+    while end - start > 2 {
+        let next = start + 2;
+        regular &= eliminate_panel(block, height, shift, start, next);
+        let (left, right) = block.split_at_mut(next * height);
+        let [a, b] = columns(&left[start * height..], height, height);
+        for (k, changed) in (next..end).zip(right.chunks_exact_mut(height)) {
+            let x = a[k] * a[start];
+            let y = b[k] * b[start + 1];
+            for i in k..height {
+                changed[i] = changed[i] - x * a[i] - y * b[i];
+            }
+        }
+        start = next;
+    }
+    regular & eliminate_panel(block, height, shift, start, end)
 }
 
 /// Eliminates the columns from `start` to `end`, which the earlier ones have changed.
@@ -205,5 +232,42 @@ pub(super) fn substitute_back_wide(block: &[f64], width: usize, x: &mut [f64]) {
     }
     for j in (0..grouped).step_by(NARROW).rev() {
         substitute_back::<NARROW>(&block[j * height + j..], height, &mut x[j..]);
+    }
+}
+
+#[test]
+fn paired_updates_preserve_the_order_of_subtractions() {
+    for start in [0, PANEL] {
+        for width in 1..=PANEL {
+            let end = start + width;
+            let height = end + 7;
+            let mut block = vec![0.; height * end];
+            for j in start..end {
+                for i in j..height {
+                    block[j * height + i] = ((i + 3 * j) % 11) as f64 / 13.;
+                }
+                block[j * height + j] = if j % 2 == 0 { 10. } else { -10. };
+            }
+            for shift in [0., 1e-8] {
+                let mut expected = block.clone();
+                let mut actual = block.clone();
+                assert!(eliminate_panel(&mut expected, height, shift, start, end));
+                assert!(eliminate_pairs(&mut actual, height, shift, start, end));
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn singular_pivot_in_a_pair_or_the_tail() {
+    for pivot in [1, 4] {
+        for shift in [0., 1e-8] {
+            let mut block = [0.; 25];
+            for j in 0..5 {
+                block[j * 5 + j] = if j == pivot { 0. } else { 1. };
+            }
+            assert_eq!(eliminate_pairs(&mut block, 5, shift, 0, 5), shift > 0.);
+        }
     }
 }
