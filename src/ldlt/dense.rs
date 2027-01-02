@@ -258,3 +258,16 @@ fn paired_updates_preserve_the_order_of_subtractions() {
         }
     }
 }
+
+#[test]
+fn singular_pivot_in_a_pair_or_the_tail() {
+    for pivot in [1, 4] {
+        for shift in [0., 1e-8] {
+            let mut block = [0.; 25];
+            for j in 0..5 {
+                block[j * 5 + j] = if j == pivot { 0. } else { 1. };
+            }
+            assert_eq!(eliminate_pairs(&mut block, 5, shift, 0, 5), shift > 0.);
+        }
+    }
+}
