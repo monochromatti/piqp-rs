@@ -263,7 +263,12 @@ impl Solver {
         let deadline = settings.deadline();
         deadline.check()?;
         let scaled = ScaledProblem::new(problem, &settings)?;
-        let kkt = KktSystem::new(&scaled, settings.kkt_form, deadline)?;
+        let kkt = KktSystem::new(
+            &scaled,
+            settings.kkt_form,
+            settings.setup_memory_limit,
+            deadline,
+        )?;
         deadline.check()?;
         // A clone would not keep the memory reserved for more limits.
         let point = || Point::new(&scaled);
@@ -314,12 +319,18 @@ impl Solver {
     }
 
     /// Changes the settings of later solves. The scaling follows at the next
-    /// [`update`](Self::update). `kkt_form` cannot change, because it decides the
-    /// pattern of the linear systems.
+    /// [`update`](Self::update). `kkt_form` and `setup_memory_limit` cannot change,
+    /// because they apply to construction of the linear systems.
     pub fn set_settings(&mut self, settings: Settings) -> Result<(), Error> {
         let settings = settings.validate()?;
         if settings.kkt_form != self.settings.kkt_form {
             return Err(Error::Setting("kkt_form", "is fixed at construction"));
+        }
+        if settings.setup_memory_limit != self.settings.setup_memory_limit {
+            return Err(Error::Setting(
+                "setup_memory_limit",
+                "is fixed at construction",
+            ));
         }
         self.settings = settings;
         Ok(())

@@ -47,6 +47,15 @@ pub enum Error {
     /// [`Settings::deadline`] passed before the problem was ready.
     #[error("the deadline passed during the setup")]
     TimeLimit,
+    /// The estimated memory for assembling the KKT pattern exceeds the limit.
+    #[error("KKT setup exceeds the {limit_bytes}-byte limit (estimated {estimated_bytes} bytes)")]
+    SetupMemoryLimit {
+        /// Estimated bytes for pattern assembly, entry maps and cached products,
+        /// capped at `usize::MAX`.
+        estimated_bytes: usize,
+        /// The configured setup memory limit.
+        limit_bytes: usize,
+    },
     /// The linear system is too large to analyse.
     #[error("factorization: {0}")]
     Factorization(String),

@@ -51,11 +51,14 @@ use crate::Error;
 use crate::ldlt::{EntryPlace, FactorError, Ldlt};
 use crate::scaled::{Point, ScaledProblem};
 use crate::settings::Deadline;
-use crate::sparse::{CscMatrix, UpperTriangular};
+use crate::sparse::CscMatrix;
 use crate::vector::{add_scaled, all_finite, dot, largest, scale};
 use std::iter::zip;
 use std::mem::{swap, take};
 use std::ops::Range;
+
+mod assembly;
+use assembly::Assembly;
 
 /// Which multipliers are eliminated from the linear system of each step.
 ///
@@ -77,6 +80,25 @@ pub enum KktForm {
     CondenseInequalities,
     /// Eliminate both, which leaves a positive definite matrix in `x`.
     CondenseAll,
+    /// Eliminate inequality rows with at most this many stored entries.
+    /// Wider inequality rows and all equality rows remain explicit.
+    CondenseInequalitiesUpTo(usize),
+}
+
+/// Cache short-row products, where recomputation can cost more than loading them.
+const MAX_CACHED_ROW_WIDTH: usize = 16;
+
+#[derive(Clone, Copy)]
+struct Elimination(Option<usize>);
+
+impl Elimination {
+    fn eliminates(self, width: usize) -> bool {
+        self.0.is_some_and(|max| width <= max)
+    }
+
+    fn caches(self, width: usize) -> bool {
+        width <= MAX_CACHED_ROW_WIDTH && self.eliminates(width)
+    }
 }
 
 /// Whether pivots are shifted during factorization (and solutions then refined).
@@ -93,24 +115,17 @@ pub(crate) enum SolveCheck {
     Checked,
 }
 
-/// How a constraint block enters the factorized matrix.
-enum BlockStorage {
-    /// Kept explicitly in the KKT matrix; `places` holds the positions of `B`.
-    Kept { places: Vec<EntryPlace> },
-    /// Eliminated via `Bᵀ C⁻¹ B`; `places` and `products` hold `B_ri B_rj` (`i ≤ j`).
-    Eliminated {
-        places: Vec<EntryPlace>,
-        products: Vec<f64>,
-    },
-}
-
 /// The multipliers of `A` or `G` in the reduced system.
 struct Block {
-    /// Their place behind `Δx`. Eliminated ones come last.
+    /// Their place behind `Δx`, in original row order within the block.
     range: Range<usize>,
     /// `δ` for `A` and `1/d` for `G`. Infinite for a row without limits.
     compliance: Vec<f64>,
-    storage: BlockStorage,
+    elimination: Elimination,
+    /// In constraint row order: explicit coefficients or triangular pair products.
+    places: Vec<EntryPlace>,
+    /// The products for cached rows only, in the same order as their places.
+    products: Vec<f64>,
 }
 
 struct Blocks {
@@ -146,6 +161,8 @@ pub(crate) struct KktSystem {
     /// The places in the factorized matrix of the entries of `P` and of the diagonal.
     hessian: Vec<EntryPlace>,
     diagonal: Vec<EntryPlace>,
+    /// Pack explicit multipliers after `Δx` just for the factor solve.
+    swaps: Vec<(usize, usize)>,
     blocks: Blocks,
     /// `ρ + β² d` for each variable.
     curvature: Vec<f64>,
@@ -164,7 +181,7 @@ pub(crate) struct KktSystem {
     s: Vec<f64>,
     z_inverse: Vec<f64>,
 
-    /// Vectors `(Δx, Δy, ν)` of the reduced system.
+    /// Vectors of the reduced system, with explicit blocks first when possible.
     rhs: Vec<f64>,
     solution: Vec<f64>,
     correction: Vec<f64>,
@@ -176,64 +193,53 @@ pub(crate) struct KktSystem {
 pub(crate) struct Factored<'a>(&'a mut KktSystem);
 
 impl KktSystem {
-    pub fn new(problem: &ScaledProblem, form: KktForm, deadline: Deadline) -> Result<Self, Error> {
+    pub fn new(
+        problem: &ScaledProblem,
+        form: KktForm,
+        memory_limit: Option<usize>,
+        deadline: Deadline,
+    ) -> Result<Self, Error> {
         deadline.check()?;
         let (n, p, m) = (problem.n, problem.p, problem.m);
-        let (y, force, kept) = match form {
-            KktForm::Full => (0..p, p..p + m, p + m),
-            KktForm::CondenseEqualities => (m..m + p, 0..m, m),
-            KktForm::CondenseInequalities => (0..p, p..p + m, p),
-            KktForm::CondenseAll => (0..p, p..p + m, 0),
+        let (keep, all) = (Elimination(None), Elimination(Some(usize::MAX)));
+        let elimination = match form {
+            KktForm::Full => [keep, keep],
+            KktForm::CondenseEqualities => [all, keep],
+            KktForm::CondenseInequalities => [keep, all],
+            KktForm::CondenseAll => [all, all],
+            KktForm::CondenseInequalitiesUpTo(max) => [keep, Elimination(Some(max))],
         };
-        // The terms of the matrix: `P`, both blocks and the diagonal.
-        let entries = [problem.hessian.nnz(), problem.at.nnz(), problem.gt.nnz()];
-        let mut terms = Vec::with_capacity(entries.iter().sum::<usize>() + n + kept);
-        problem
-            .hessian
-            .entries()
-            .for_each(|(i, j, _)| terms.push((i, j)));
-        let mut ends = [0; 2];
-        for (end, (range, rows)) in zip(&mut ends, [(&y, &problem.at), (&force, &problem.gt)]) {
-            if range.end > kept {
-                for_each_product(rows, |i, j, _| terms.push((i, j)));
-            } else {
-                let entries = rows.entries();
-                entries.for_each(|(j, r, _)| terms.push((j, n + range.start + r)));
-            }
-            *end = terms.len();
-        }
-        terms.extend((0..n + kept).map(|k| (k, k)));
-        deadline.check()?;
-
-        let (pattern, position) = UpperTriangular::from_places(n + kept, terms);
-        let (factors, place) = Ldlt::new(&pattern, deadline)?;
-        let places: Vec<EntryPlace> = position.into_iter().map(|k| place[k]).collect();
-        let block = |range: Range<usize>, places: &[EntryPlace]| {
-            let storage = if range.end > kept {
-                BlockStorage::Eliminated {
-                    places: places.to_vec(),
-                    products: vec![0.; places.len()],
-                }
-            } else {
-                BlockStorage::Kept {
-                    places: places.to_vec(),
-                }
-            };
-            Block {
-                compliance: vec![1.; range.len()],
-                storage,
-                range,
-            }
+        // Keep the explicit inequality block adjacent to x in CondenseEqualities.
+        // Only selective condensation needs to pack individual rows for the solve.
+        let starts = if form == KktForm::CondenseEqualities {
+            [m, 0]
+        } else {
+            [0, p]
         };
-        let start = problem.hessian.nnz();
+        let Assembly {
+            factors,
+            hessian,
+            diagonal,
+            blocks: [y, force],
+            cached,
+            swaps,
+        } = Assembly::new(problem, elimination, starts, memory_limit, deadline)?;
+        let block = |index: usize, len, places| Block {
+            compliance: vec![1.; len],
+            range: starts[index]..starts[index] + len,
+            elimination: elimination[index],
+            places,
+            products: vec![0.; cached[index]],
+        };
         let (limits, unknowns) = (2 * (m + n), || vec![0.; n + p + m]);
         let mut system = Self {
             factors,
-            hessian: places[..start].to_vec(),
-            diagonal: places[ends[1]..].to_vec(),
+            hessian,
+            diagonal,
+            swaps,
             blocks: Blocks {
-                equalities: block(y, &places[start..ends[0]]),
-                inequalities: block(force, &places[ends[0]..ends[1]]),
+                equalities: block(0, p, y),
+                inequalities: block(1, m, force),
             },
             curvature: vec![0.; n],
             shift: 0.,
@@ -272,11 +278,19 @@ impl KktSystem {
             (&mut self.blocks.equalities, &problem.at),
             (&mut self.blocks.inequalities, &problem.gt),
         ] {
-            if let BlockStorage::Eliminated { products, .. } = &mut block.storage {
-                let mut products = products.iter_mut();
-                for_each_product(rows, |_, _, v| {
-                    *products.next().expect("the pattern has all products") = v;
-                });
+            if block.products.is_empty() {
+                continue;
+            }
+            let mut products = &mut block.products[..];
+            for r in 0..rows.ncols() {
+                let values = &rows.values()[rows.range(r)];
+                if block.elimination.caches(values.len()) {
+                    let (cached, rest) = products.split_at_mut(pairs(values.len()));
+                    products = rest;
+                    for (out, value) in zip(cached, row_products(values)) {
+                        *out = value;
+                    }
+                }
             }
         }
     }
@@ -325,38 +339,58 @@ impl KktSystem {
         for (&place, curvature) in zip(variables, &self.curvature) {
             matrix[place] += curvature;
         }
+        let mut diagonal = multipliers.iter();
+        let check_deadline = || deadline.check().map_err(|_| FactorError::TimeLimit);
         for (block, rows) in self.blocks.paired(problem) {
-            match &block.storage {
-                BlockStorage::Eliminated { places, products } => {
-                    let mut terms = zip(places, products);
-                    for (r, c) in block.compliance.iter().enumerate() {
-                        let weight = 1. / (c + self.shift);
-                        let length = rows.column(r).len();
-                        for (&place, product) in terms.by_ref().take(length * (length + 1) / 2) {
-                            matrix[place] += weight * product;
+            let (mut places, mut products) = (&block.places[..], &block.products[..]);
+            for (r, &c) in block.compliance.iter().enumerate() {
+                if r % 128 == 0 {
+                    check_deadline()?;
+                }
+                let values = &rows.values()[rows.range(r)];
+                let width = values.len();
+                if block.elimination.eliminates(width) {
+                    let (row_places, rest) = places.split_at(pairs(width));
+                    places = rest;
+                    let weight = 1. / (c + self.shift);
+                    if block.elimination.caches(width) {
+                        let (cached, rest) = products.split_at(row_places.len());
+                        products = rest;
+                        if !c.is_infinite() {
+                            for (&place, &product) in zip(row_places, cached) {
+                                matrix[place] += weight * product;
+                            }
+                        }
+                    } else if !c.is_infinite() {
+                        let mut products = row_products(values);
+                        for chunk in row_places.chunks(16_384) {
+                            check_deadline()?;
+                            for (&place, product) in zip(chunk, &mut products) {
+                                matrix[place] += weight * product;
+                            }
                         }
                     }
-                }
-                BlockStorage::Kept { places } => {
-                    for (&place, v) in zip(places, rows.values()) {
-                        matrix[place] = *v;
-                    }
-                    let diagonal = &multipliers[block.range.clone()];
-                    for (r, (&place, c)) in zip(diagonal, &block.compliance).enumerate() {
-                        matrix[place] = -c;
-                        if c.is_infinite() {
-                            // A row without limits is not part of the system: it becomes
-                            // `-ν = 0`.
-                            matrix[place] = -1.;
-                            for &place in &places[rows.col_ptr()[r]..rows.col_ptr()[r + 1]] {
-                                matrix[place] = 0.;
-                            }
+                } else {
+                    let (row_places, rest) = places.split_at(width);
+                    places = rest;
+                    let &place = diagonal.next().expect("each explicit row has a diagonal");
+                    // A row without limits becomes `-ν = 0`.
+                    let active = !c.is_infinite();
+                    matrix[place] = if active { -c } else { -1. };
+                    for (places, values) in zip(row_places.chunks(16_384), values.chunks(16_384)) {
+                        if width > 16_384 {
+                            check_deadline()?;
+                        }
+                        for (&place, &v) in zip(places, values) {
+                            matrix[place] = if active { v } else { 0. };
                         }
                     }
                 }
             }
         }
+        check_deadline()?;
         self.factors.factorize(self.shift, deadline)?;
+        check_deadline()?;
         self.valid = true;
         Ok(Factored(self))
     }
@@ -427,28 +461,46 @@ impl KktSystem {
         let n = problem.n;
         self.correction.copy_from_slice(&self.error);
         for (block, rows) in self.blocks.paired(problem) {
-            if matches!(block.storage, BlockStorage::Eliminated { .. }) {
-                // r_x + Bᵀ C⁻¹ r
-                let (x, multipliers) = self.correction.split_at_mut(n);
-                let r = &mut multipliers[block.range.clone()];
-                for (r, c) in zip(&mut *r, &block.compliance) {
-                    *r /= c + self.shift;
-                }
-                rows.add_mul(1., r, x);
+            if block.elimination.0.is_none() {
+                continue;
             }
+            let (x, multipliers) = self.correction.split_at_mut(n);
+            for (row, (r, c)) in
+                zip(&multipliers[block.range.clone()], &block.compliance).enumerate()
+            {
+                if !c.is_infinite() && block.elimination.eliminates(rows.range(row).len()) {
+                    // r_x + Bᵀ C⁻¹ r, for eliminated rows only.
+                    let scaled = r / (c + self.shift);
+                    for (i, v) in rows.column(row) {
+                        x[i] += v * scaled;
+                    }
+                }
+            }
+        }
+        for &(packed, original) in &self.swaps {
+            self.correction.swap(packed, original);
         }
         self.factors
             .solve(&mut self.correction[..self.diagonal.len()]);
+        for &(packed, original) in self.swaps.iter().rev() {
+            self.correction.swap(packed, original);
+        }
         for (block, rows) in self.blocks.paired(problem) {
-            if matches!(block.storage, BlockStorage::Eliminated { .. }) {
-                // ν = C⁻¹ (B Δx - r)
-                let (x, multipliers) = self.correction.split_at_mut(n);
-                let force = &mut multipliers[block.range.clone()];
-                force.fill(0.);
-                rows.add_transpose_mul(1., x, force);
-                let r = &self.error[n..][block.range.clone()];
-                for (force, (r, c)) in zip(force, zip(r, &block.compliance)) {
-                    *force = (*force - r) / (c + self.shift);
+            if block.elimination.0.is_none() {
+                continue;
+            }
+            let (x, multipliers) = self.correction.split_at_mut(n);
+            let force = &mut multipliers[block.range.clone()];
+            let r = &self.error[n..][block.range.clone()];
+            for (row, (force, (r, c))) in zip(force, zip(r, &block.compliance)).enumerate() {
+                if block.elimination.eliminates(rows.range(row).len()) {
+                    // ν = C⁻¹ (B Δx - r)
+                    *force = if c.is_infinite() {
+                        0.
+                    } else {
+                        let bx: f64 = rows.column(row).map(|(i, v)| v * x[i]).sum();
+                        (bx - r) / (c + self.shift)
+                    };
                 }
             }
         }
@@ -564,15 +616,17 @@ impl Factored<'_> {
     }
 }
 
-/// Calls `add(i, j, v)` for every product `v = B_ri B_rj` with `i ≤ j`, row by row.
-fn for_each_product(rows: &CscMatrix, mut add: impl FnMut(usize, usize, f64)) {
-    for r in 0..rows.ncols() {
-        for (j, vj) in rows.column(r) {
-            for (i, vi) in rows.column(r).take_while(|&(i, _)| i <= j) {
-                add(i, j, vi * vj);
-            }
-        }
-    }
+/// Count after setup has checked that the product fits.
+fn pairs(width: usize) -> usize {
+    (width as u64 * (width as u64 + 1) / 2) as usize
+}
+
+/// `B_ri B_rj` for `i ≤ j`, in the same order as one row's factor destinations.
+fn row_products(values: &[f64]) -> impl Iterator<Item = f64> + '_ {
+    values
+        .iter()
+        .enumerate()
+        .flat_map(|(j, &vj)| values[..=j].iter().map(move |&vi| vi * vj))
 }
 
 #[cfg(test)]
@@ -600,7 +654,7 @@ mod tests {
         // last variable each time. One direction for each distinct element is enough.
         let diagonal = [1., 1e-8, 3e-9, 1e-9];
         let problem = unconstrained(&diagonal);
-        let mut system = KktSystem::new(&problem, KktForm::Full, Deadline(None)).unwrap();
+        let mut system = KktSystem::new(&problem, KktForm::Full, None, Deadline(None)).unwrap();
         let (point, mut step) = (Point::new(&problem), Point::new(&problem));
         let mut factored = system
             .factorize(&problem, &point, 0., 1., Shift::Small, Deadline(None))

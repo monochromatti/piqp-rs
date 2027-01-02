@@ -153,10 +153,19 @@ iterations and the time per period, including the update:
 | `deadline` | `None` | When to give up, checked during setup, iterations and long factorizations. |
 | `warm_start` | `false` | Whether `solve` starts from the last solution. |
 | `kkt_form` | `Full` | Which multipliers are eliminated from the linear systems. |
+| `setup_memory_limit` | `None` | Maximum estimated bytes for KKT pattern assembly. |
 
 `KktForm::Full` is the most accurate form. The others can be faster when each
 constraint has few entries, but are less accurate on badly scaled linear
 programs.
+
+Each condensed row with `r` stored entries contributes `r(r + 1) / 2` terms.
+Use `KktForm::CondenseInequalitiesUpTo(16)`, for example, to condense only
+inequality rows with at most 16 stored entries and keep the wider rows explicit.
+Set `setup_memory_limit` to reject an over-budget setup with a recoverable
+`Error::SetupMemoryLimit` before expanding any pairs. It applies to all KKT forms,
+including `Full`. The estimate covers pattern assembly, factor-entry maps and
+cached products; it does not include ordering or factorization storage.
 
 ## Performance
 

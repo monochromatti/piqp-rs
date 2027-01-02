@@ -15,7 +15,7 @@
 //!   [`KktForm::CondenseAll`](crate::KktForm::CondenseAll).
 
 use crate::Error;
-use crate::sparse::UpperTriangular;
+use crate::sparse::UpperPattern;
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::sparse::SymbolicSparseColMatRef;
 use faer::sparse::linalg::amd;
@@ -28,8 +28,11 @@ const VARIABLES_PER_ROW: usize = 4;
 /// default of 10 is slow if there are many nodes just below that limit.
 const DENSE: f64 = 5.;
 
+// AMD uses signed indices for the symmetric graph, which stores each edge twice.
+const MAX_AMD_EDGES: usize = i32::MAX as usize / 2;
+
 /// Chooses the order for a symmetric matrix.
-pub(super) fn elimination_order(upper: &UpperTriangular) -> Result<Vec<u32>, Error> {
+pub(super) fn elimination_order(upper: &UpperPattern<'_>) -> Result<Vec<u32>, Error> {
     let n = upper.ncols();
     let mut order = leaves(upper);
     let mut stays = vec![true; n];
@@ -38,7 +41,7 @@ pub(super) fn elimination_order(upper: &UpperTriangular) -> Result<Vec<u32>, Err
     let is_leaf: Vec<bool> = stays.iter().map(|stays| !stays).collect();
     // The earlier neighbours of a node, without the leaves.
     let neighbours = |j: usize| {
-        let rows = &upper.row_idx()[upper.col_ptr()[j]..upper.col_ptr()[j + 1]];
+        let rows = &upper.row_idx[upper.col_ptr[j]..upper.col_ptr[j + 1]];
         let is_leaf = &is_leaf;
         rows.iter().copied().filter(move |&i| i != j && !is_leaf[i])
     };
@@ -51,9 +54,16 @@ pub(super) fn elimination_order(upper: &UpperTriangular) -> Result<Vec<u32>, Err
     }
     let same = |&i: &usize, &j: &usize| last[i] && last[j] && neighbours(i).eq(neighbours(j));
     let mut connected = vec![Vec::new(); n];
+    let mut clique_edges = 0;
     for group in nodes.chunk_by(same).filter(|group| group.len() > 1) {
         let around: Vec<usize> = neighbours(group[0]).collect();
         if around.len() <= VARIABLES_PER_ROW * group.len() {
+            let width = around.len() as u128;
+            let edges = width * width.saturating_sub(1) / 2;
+            clique_edges += edges;
+            if edges > MAX_AMD_EDGES as u128 || clique_edges > u32::MAX as u128 {
+                return Err(order_size_overflow());
+            }
             for &j in group {
                 stays[j] = false;
                 order.push(j as u32);
@@ -69,7 +79,7 @@ pub(super) fn elimination_order(upper: &UpperTriangular) -> Result<Vec<u32>, Err
     let mut rank = vec![0; n];
     let mut col_ptr = Vec::with_capacity(nodes.len() + 1);
     col_ptr.push(0);
-    let (mut row_idx, mut column) = (Vec::with_capacity(upper.nnz()), Vec::new());
+    let (mut row_idx, mut column) = (Vec::with_capacity(upper.row_idx.len()), Vec::new());
     for (k, &j) in nodes.iter().enumerate() {
         rank[j] = k as u32;
         column.clear();
@@ -77,8 +87,15 @@ pub(super) fn elimination_order(upper: &UpperTriangular) -> Result<Vec<u32>, Err
         column.extend(connected[j].iter().map(|&i| rank[i]));
         column.sort_unstable();
         column.dedup();
+        let end = row_idx
+            .len()
+            .checked_add(column.len())
+            .ok_or_else(order_size_overflow)?;
+        if end > MAX_AMD_EDGES {
+            return Err(order_size_overflow());
+        }
         row_idx.extend_from_slice(&column);
-        col_ptr.push(row_idx.len() as u32);
+        col_ptr.push(end as u32);
     }
     let rest = minimum_degree(&col_ptr, &row_idx)?;
     order.extend(rest.iter().map(|&k| nodes[k as usize] as u32));
@@ -86,10 +103,10 @@ pub(super) fn elimination_order(upper: &UpperTriangular) -> Result<Vec<u32>, Err
 }
 
 /// The nodes that have at most one neighbour when all before them are gone.
-fn leaves(upper: &UpperTriangular) -> Vec<u32> {
+fn leaves(upper: &UpperPattern<'_>) -> Vec<u32> {
     // The exclusive or of the neighbours of a node with one neighbour is that one.
     let mut neighbours = vec![(0u32, 0u32); upper.ncols()];
-    for (i, j, _) in upper.entries().filter(|&(i, j, _)| i != j) {
+    for (i, j) in upper.entries().filter(|&(i, j)| i != j) {
         for (node, other) in [(i, j), (j, i)] {
             neighbours[node].0 += 1;
             neighbours[node].1 ^= other as u32;
@@ -120,8 +137,12 @@ fn leaves(upper: &UpperTriangular) -> Vec<u32> {
 /// neighbours of each node.
 fn minimum_degree(col_ptr: &[u32], row_idx: &[u32]) -> Result<Vec<u32>, Error> {
     let n = col_ptr.len() - 1;
+    if n >= i32::MAX as usize {
+        return Err(order_size_overflow());
+    }
     let pattern = SymbolicSparseColMatRef::new_checked(n, n, col_ptr, None, row_idx);
-    let mut work = MemBuffer::new(amd::order_scratch::<u32>(n, row_idx.len()));
+    let mut work = MemBuffer::try_new(amd::order_scratch::<u32>(n, row_idx.len()))
+        .map_err(|_| Error::Factorization("could not allocate AMD ordering workspace".into()))?;
     let (mut order, mut inverse) = (vec![0; n], vec![0; n]);
     let control = amd::Control {
         dense: DENSE,
@@ -133,13 +154,17 @@ fn minimum_degree(col_ptr: &[u32], row_idx: &[u32]) -> Result<Vec<u32>, Error> {
     Ok(order)
 }
 
+fn order_size_overflow() -> Error {
+    Error::Factorization("AMD ordering graph exceeds the index limit".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn order(n: usize, edges: &[(usize, usize)]) -> Vec<u32> {
-        let (upper, _) = UpperTriangular::from_places(n, edges.to_vec());
-        let order = elimination_order(&upper).unwrap();
+        let (upper, _) = crate::sparse::UpperTriangular::from_places(n, edges.to_vec());
+        let order = elimination_order(&upper.pattern()).unwrap();
         let mut sorted = order.clone();
         sorted.sort_unstable();
         assert!(sorted.into_iter().eq(0..n as u32), "{order:?}");

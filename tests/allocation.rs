@@ -27,41 +27,46 @@ static ALLOCATOR: Counting = Counting;
 /// A chain of `n` variables whose neighbours may differ by at most one. With
 /// `dense`, the curvature couples all variables. The matrix is then large and full
 /// enough for the factorization to work on dense blocks.
-fn chain(n: usize, dense: bool, upper: f64) -> Problem {
+fn chain(n: usize, dense: bool, upper: f64, singleton: bool) -> Problem {
     let mut entries: Vec<_> = (0..n).map(|j| (j, j, 2.)).collect();
     if dense {
         entries.extend((0..n).flat_map(|j| (0..j).map(move |i| (i, j, 1.))));
     }
     let p = CscMatrix::from_triplets(n, n, entries).unwrap();
     let c = (0..n).map(|j| 9. * (j as f64).sin()).collect();
-    let differences = (0..n - 1).flat_map(|i| [(i, i, -1.), (i, i + 1, 1.)]);
-    let g = CscMatrix::from_triplets(n - 1, n, differences).unwrap();
+    let offset = usize::from(singleton);
+    let differences = (0..n - 1).flat_map(|i| [(i + offset, i, -1.), (i + offset, i + 1, 1.)]);
+    let rows = n - 1 + offset;
+    let singleton = singleton.then_some((0, 0, 1.));
+    let g = CscMatrix::from_triplets(rows, n, singleton.into_iter().chain(differences)).unwrap();
     let a = CscMatrix::from_triplets(1, n, (0..n).map(|j| (0, j, 1.))).unwrap();
     Problem::new(p, c)
         .equalities(a, vec![1.])
-        .inequalities(g, vec![-1.; n - 1], vec![1.; n - 1])
+        .inequalities(g, vec![-1.; rows], vec![1.; rows])
         .bounds(vec![-2.; n], vec![upper; n])
 }
 
 #[test]
 fn updates_and_solves_allocate_nothing() {
     let forms = [
+        KktForm::CondenseInequalitiesUpTo(1),
         KktForm::Full,
         KktForm::CondenseEqualities,
         KktForm::CondenseInequalities,
         KktForm::CondenseAll,
     ];
     // Products of dense blocks use a buffer that is created once per thread.
-    let dense = chain(300, true, 1.5);
+    let dense = chain(300, true, 1.5, false);
     let mut solver = Solver::new(&dense, Settings::default()).unwrap();
     assert_eq!(solver.solve().status, Status::Solved);
 
     for (n, dense) in [(80, false), (300, true)] {
         for kkt_form in forms {
+            let selective = kkt_form == KktForm::CondenseInequalitiesUpTo(1);
             for always_refine in [false, true] {
                 // The first problem has fewer limits than the second.
-                let first = chain(n, dense, f64::INFINITY);
-                let second = chain(n, dense, 1.5);
+                let first = chain(n, dense, f64::INFINITY, selective);
+                let second = chain(n, dense, 1.5, selective);
                 let settings = Settings {
                     kkt_form,
                     always_refine,

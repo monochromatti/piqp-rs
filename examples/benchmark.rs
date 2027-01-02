@@ -50,12 +50,17 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn set(settings: &mut Settings, key: &str, value: &str) -> Result<(), Box<dyn Error>> {
     match key {
         "kkt" => {
-            settings.kkt_form = match value {
-                "full" => KktForm::Full,
-                "equalities" => KktForm::CondenseEqualities,
-                "inequalities" => KktForm::CondenseInequalities,
-                "all" => KktForm::CondenseAll,
-                _ => return Err("kkt is full, equalities, inequalities or all".into()),
+            settings.kkt_form = match (value, value.strip_prefix("inequalities:")) {
+                ("full", _) => KktForm::Full,
+                ("equalities", _) => KktForm::CondenseEqualities,
+                ("inequalities", _) => KktForm::CondenseInequalities,
+                ("all", _) => KktForm::CondenseAll,
+                (_, Some(width)) => KktForm::CondenseInequalitiesUpTo(width.parse()?),
+                _ => {
+                    return Err(
+                        "kkt is full, equalities, inequalities, inequalities:N or all".into(),
+                    );
+                }
             }
         }
         "eps" => {
@@ -68,6 +73,7 @@ fn set(settings: &mut Settings, key: &str, value: &str) -> Result<(), Box<dyn Er
         "scale_cost" => settings.scale_cost = value.parse()?,
         "refine" => settings.always_refine = value.parse()?,
         "max_iter" => settings.max_iter = value.parse()?,
+        "setup_memory_limit" => settings.setup_memory_limit = Some(value.parse()?),
         _ => return Err(format!("unknown setting {key}").into()),
     }
     Ok(())

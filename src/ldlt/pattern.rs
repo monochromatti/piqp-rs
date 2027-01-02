@@ -13,7 +13,7 @@
 //!
 //! and a block joins its parent in the elimination tree if that takes less time.
 
-use crate::sparse::{UpperTriangular, sorted_by_key};
+use crate::sparse::{UpperPattern, sorted_by_key};
 use std::iter::zip;
 
 /// Blocks in the order of elimination.
@@ -75,20 +75,22 @@ struct Draft {
 
 impl Pattern {
     /// Divides the factor of a symmetric matrix given an order of elimination.
-    pub fn new(upper: &UpperTriangular, order: &[u32]) -> Self {
+    pub fn new(upper: &UpperPattern<'_>, order: &[u32]) -> Self {
         let n = order.len();
-        let mut edges = Vec::with_capacity(upper.nnz());
-        let entries = upper.entries().filter(|(i, j, _)| i != j);
-        entries.for_each(|(i, j, _)| edges.push([i as u32, j as u32]));
+        let mut edges = Vec::with_capacity(upper.row_idx.len());
+        let entries = upper.entries().filter(|(i, j)| i != j);
+        entries.for_each(|(i, j)| edges.push([i as u32, j as u32]));
         renumber(&mut edges, &inverse(order));
         let before = Neighbours::new(n, edges.iter().map(|&[low, high]| [high, low]));
         let parent = elimination_tree(&before, n);
+        drop(before);
 
         // In postorder, each subtree is the range that ends with its root. This does not
         // change the entries of `L`.
         let place = postorder(&parent);
         renumber(&mut edges, &place);
         let after = Neighbours::new(n, edges.iter().copied());
+        drop(edges);
         let (mut order, old) = (order.to_vec(), order);
         let (mut parent, old_parent) = (vec![None; n], parent);
         for (&new, (&node, p)) in zip(&place, zip(old, old_parent)) {
@@ -358,7 +360,7 @@ mod tests {
             .unwrap()
             .upper_triangle();
         let order: Vec<u32> = (0..n as u32).collect();
-        let pattern = Pattern::new(&upper, &order);
+        let pattern = Pattern::new(&upper.pattern(), &order);
         let blocks = pattern.blocks.iter();
         blocks.map(|shape| (shape.width, shape.length)).collect()
     }

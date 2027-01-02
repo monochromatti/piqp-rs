@@ -17,7 +17,7 @@ mod pattern;
 
 use crate::Error;
 use crate::settings::Deadline;
-use crate::sparse::UpperTriangular;
+use crate::sparse::UpperPattern;
 use factor::Factor;
 use order::elimination_order;
 use pattern::Pattern;
@@ -33,7 +33,7 @@ pub(crate) enum FactorError {
 }
 
 /// The position of a matrix entry inside an [`Ldlt`] factor's storage.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(transparent)]
 pub(crate) struct EntryPlace(u32);
 
@@ -59,25 +59,27 @@ impl IndexMut<EntryPlace> for ValuesMut<'_> {
 /// A symmetric matrix of fixed pattern and its factors.
 pub(crate) struct Ldlt(Factor);
 
+pub(crate) fn check_pattern_size(entries: usize) -> Result<(), Error> {
+    u32::try_from(entries)
+        .map(|_| ())
+        .map_err(|_| Error::Factorization("the matrix has more than u32::MAX entries".into()))
+}
+
 impl Ldlt {
     /// Orders and analyses the pattern of a symmetric matrix and allocates all memory.
     /// Also returns the place of each entry of the pattern among the
     /// [values](Self::clear_values).
     pub fn new(
-        upper: &UpperTriangular,
+        upper: &UpperPattern<'_>,
         deadline: Deadline,
     ) -> Result<(Self, Vec<EntryPlace>), Error> {
-        if u32::try_from(upper.nnz()).is_err() {
-            let message = "the matrix has more than 2³² entries";
-            return Err(Error::Factorization(message.into()));
-        }
+        check_pattern_size(upper.row_idx.len())?;
         deadline.check()?;
         let order = elimination_order(upper)?;
         deadline.check()?;
         let pattern = Pattern::new(upper, &order);
         deadline.check()?;
-        let entries = upper.entries().map(|(i, j, _)| (i, j));
-        let (factor, places) = Factor::new(pattern, entries)?;
+        let (factor, places) = Factor::new(pattern, upper.entries())?;
         Ok((Self(factor), places))
     }
 
@@ -102,7 +104,7 @@ impl Ldlt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sparse::CscMatrix;
+    use crate::sparse::{CscMatrix, UpperTriangular};
     use std::time::Instant;
 
     /// A quasi-definite matrix from a cheap deterministic sequence.
@@ -182,7 +184,7 @@ mod tests {
             gaps,
         ] {
             let n = matrix.ncols();
-            let (mut factors, places) = Ldlt::new(&matrix, Deadline(None)).unwrap();
+            let (mut factors, places) = Ldlt::new(&matrix.pattern(), Deadline(None)).unwrap();
             assert_eq!(factorize(&mut factors, &places, matrix.values()), Ok(()));
             let b: Vec<f64> = (0..n).map(|i| (i as f64).sin()).collect();
             let mut x = b.clone();
@@ -196,7 +198,7 @@ mod tests {
     #[test]
     fn refactorization_uses_the_new_values() {
         let mut matrix = sample(30, 10);
-        let (mut factors, places) = Ldlt::new(&matrix, Deadline(None)).unwrap();
+        let (mut factors, places) = Ldlt::new(&matrix.pattern(), Deadline(None)).unwrap();
         assert_eq!(factorize(&mut factors, &places, matrix.values()), Ok(()));
         for (k, v) in matrix.values_mut().iter_mut().enumerate() {
             *v *= 1. + 0.1 * (k as f64).cos();
@@ -212,7 +214,7 @@ mod tests {
     #[test]
     fn the_analysis_ends_at_the_deadline() {
         let expired = Deadline(Some(Instant::now()));
-        let result = Ldlt::new(&sample(12, 5), expired);
+        let result = Ldlt::new(&sample(12, 5).pattern(), expired);
         assert_eq!(result.err(), Some(Error::TimeLimit));
     }
 
@@ -220,7 +222,7 @@ mod tests {
     fn a_shift_survives_large_values_that_cancel() {
         // The second pivot is 1e10 - 1e10, and 1e10 + 1e-8 rounds to 1e10.
         let matrix = CscMatrix::from_rows(&[[1e10, 1e10], [0., 1e10]]).upper_triangle();
-        let (mut factors, places) = Ldlt::new(&matrix, Deadline(None)).unwrap();
+        let (mut factors, places) = Ldlt::new(&matrix.pattern(), Deadline(None)).unwrap();
         assert_eq!(
             factorize(&mut factors, &places, matrix.values()),
             Err(FactorError::Singular)
@@ -236,7 +238,7 @@ mod tests {
     fn a_zero_pivot_is_reported_and_leaves_the_storage_usable() {
         // [1 1; 1 1] is singular, [1 1; 1 3] is not.
         let matrix = CscMatrix::from_rows(&[[1., 1.], [0., 1.]]).upper_triangle();
-        let (mut factors, places) = Ldlt::new(&matrix, Deadline(None)).unwrap();
+        let (mut factors, places) = Ldlt::new(&matrix.pattern(), Deadline(None)).unwrap();
         assert_eq!(
             factorize(&mut factors, &places, &[1., 1., 1.]),
             Err(FactorError::Singular)
